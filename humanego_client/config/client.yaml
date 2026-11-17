@@ -68,7 +68,10 @@ episode:
   timeout_s: 120.0
   repeat_delay_s: null  # Set to e.g. 5.0 to repeat after a pause.
   initial_pose:
-    # Aim each gripper horizontally toward the other from the measured TCPs.
-    face_each_other: true
+    # Fixed right-hand orientation in base coordinates: X forward, Y left, Z up.
+    right_hand_rotation_in_base:
+      - [1.0, 0.0, 0.0]
+      - [0.0, 1.0, 0.0]
+      - [0.0, 0.0, 1.0]
   reset_timeout_s: 15.0
   reset_tolerance_rad: 0.10

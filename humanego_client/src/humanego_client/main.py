@@ -12,8 +12,6 @@ from .cli import apply_control_mode, parse_args
 from .config import load_calibrations, load_config, load_yaml
 from .episode import EpisodeConfig, capture_home_pose, move_arms, plan_initial_pose, wait_for_stable_feedback
 from .ik import (
-    LEFT_ARM_JOINTS,
-    ArmIK,
     RightArmIK,
     URDFFrameFK,
     joint_feedback_map,
@@ -137,7 +135,6 @@ def run(config_path: str, control_mode: str | None = None):
     apply_control_mode(config, control_mode)
     robot_cfg = config["robot"]
     control = config["control"]
-    episode = EpisodeConfig.load(config.get("episode"), control["mode"], robot_cfg["active_joint_names"])
     max_state_age = float(config["ipc"]["max_state_age_s"])
     camera_cfg = load_yaml(config["camera_config"])
     stereo, hand_eye = load_calibrations(config["calibration_dir"])
@@ -153,17 +150,8 @@ def run(config_path: str, control_mode: str | None = None):
         hand_eye["T_optical_from_urdf_camera"], "T_optical_from_urdf_camera"
     )
     arms = [(ik, T_urdf_ee_from_hand)]
-    initialize_arms = (
-        episode is not None and control["mode"] == "execute"
-        and (episode.face_each_other or episode.right_hand_rotation_in_base is not None)
-    )
-    if initialize_arms:
-        left_ik = ArmIK(
-            robot_cfg["urdf_path"], robot_cfg["base_frame"], robot_cfg["left_ee_frame"],
-            LEFT_ARM_JOINTS, side="left",
-        )
-        left_hand = validate_transform(robot_cfg["T_urdf_left_ee_from_hand"], "T_urdf_left_ee_from_hand")
-        arms.append((left_ik, left_hand))
+    active_joint_names = [name for arm, _ in arms for name in arm.active_joint_names]
+    episode = EpisodeConfig.load(config.get("episode"), control["mode"], active_joint_names)
     bridge = RosBridgeClient(config["ipc"]["endpoint"], int(config["ipc"]["timeout_ms"]))
     remote = runner = camera = None
     safety = None
@@ -192,12 +180,12 @@ def run(config_path: str, control_mode: str | None = None):
         home = episode.home_joint_positions_rad if episode is not None else None
         startup_poses = None
         if episode is not None and control["mode"] == "execute":
-            LOG.info("INITIAL_POSE_WAIT waiting_for=stable_head_and_arm_feedback")
-            state = wait_for_stable_feedback(bridge, max_state_age, include_head=True)
+            LOG.info("INITIAL_POSE_WAIT waiting_for=stable_head_and_active_arm_feedback")
+            state = wait_for_stable_feedback(bridge, max_state_age, active_joint_names, include_head=True)
             start = joint_feedback_map(state["feedback"])
-            if initialize_arms:
+            if episode.right_hand_rotation_in_base is not None:
                 home, startup_poses = plan_initial_pose(arms, start, episode)
-            LOG.info("INITIAL_POSE_START sending arm targets and right gripper open")
+            LOG.info("INITIAL_POSE_START arms=%s", ",".join(arm.side for arm, _ in arms))
             move_arms(
                 bridge, arms, ActionSafety(control, np.eye(4)), episode, home,
                 max_state_age=max_state_age,

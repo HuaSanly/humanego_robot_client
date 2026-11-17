@@ -122,6 +122,7 @@ class ArmIK:
         expected_joints = {"right": RIGHT_ARM_JOINTS, "left": LEFT_ARM_JOINTS}[side]
         if len(active_joint_names) != len(expected_joints) or set(active_joint_names) != set(expected_joints):
             raise ValueError(f"active_joint_names must name the seven {side} arm URDF joints")
+        self.side = side
         elements = urdf_chain_elements(urdf_path, base_link, tip_link)
         self.chain = Chain.from_urdf_file(urdf_path, base_elements=elements)
         self.link_names = [getattr(link, "name", "") for link in self.chain.links]
