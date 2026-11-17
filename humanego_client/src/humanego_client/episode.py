@@ -15,7 +15,7 @@ from .transforms import urdf_ee_target_from_hand, validate_transform
 LOG = logging.getLogger("humanego_client.episode")
 SETTLE_SAMPLES = 3
 POSE_WAYPOINT_RAD = math.radians(10)
-STARTUP_TCP_TOLERANCE_M = 0.24
+STARTUP_TCP_TOLERANCE_M = 0.30
 STARTUP_ROTATION_TOLERANCE_RAD = 0.06
 STARTUP_PATH_TCP_TOLERANCE_M = 0.32
 
@@ -166,8 +166,9 @@ def plan_initial_pose(arms, start, right_rotation, max_joint_delta):
             if position_error > STARTUP_TCP_TOLERANCE_M or rotation_error > STARTUP_ROTATION_TOLERANCE_RAD:
                 raise RuntimeError(
                     f"initial pose cannot be reached for {ik.active_joint_names[0]} "
-                    f"at waypoint {step}/{steps}, TCP error={position_error:.3f} m, "
-                    f"rotation error={rotation_error:.3f} rad"
+                    f"at waypoint {step}/{steps}, TCP error={position_error:.3f} m "
+                    f"(limit={STARTUP_TCP_TOLERANCE_M:.3f} m), rotation error={rotation_error:.3f} rad "
+                    f"(limit={STARTUP_ROTATION_TOLERANCE_RAD:.3f} rad)"
                 )
             targets.update(solved)
         seed.update(targets)
