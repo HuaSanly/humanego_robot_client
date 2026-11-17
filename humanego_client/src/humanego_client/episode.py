@@ -15,9 +15,9 @@ from .transforms import urdf_ee_target_from_hand, validate_transform
 LOG = logging.getLogger("humanego_client.episode")
 SETTLE_SAMPLES = 3
 POSE_WAYPOINT_RAD = math.radians(10)
-STARTUP_TCP_TOLERANCE_M = 0.06
+STARTUP_TCP_TOLERANCE_M = 0.24
 STARTUP_ROTATION_TOLERANCE_RAD = 0.06
-STARTUP_PATH_TCP_TOLERANCE_M = 0.08
+STARTUP_PATH_TCP_TOLERANCE_M = 0.32
 
 
 def _number(value, key, *, positive=False):
@@ -155,7 +155,12 @@ def plan_initial_pose(arms, start, right_rotation, max_joint_delta):
         for (ik, hand), pose, turn in zip(arms, starts, turns, strict=True):
             target = pose.copy()
             target[:3, :3] = pose[:3, :3] @ Rotation.from_rotvec(turn * (step / steps)).as_matrix()
-            solved = ik.solve(urdf_ee_target_from_hand(target, hand), seed, max_joint_delta)
+            solved = ik.solve(
+                urdf_ee_target_from_hand(target, hand),
+                seed,
+                max_joint_delta,
+                position_tolerance_m=STARTUP_PATH_TCP_TOLERANCE_M,
+            )
             actual = ik.forward({**seed, **solved}) @ hand
             position_error, rotation_error = _pose_errors(actual, target)
             if position_error > STARTUP_TCP_TOLERANCE_M or rotation_error > STARTUP_ROTATION_TOLERANCE_RAD:

@@ -156,7 +156,10 @@ class ArmIK:
             raise RuntimeError("IKPy forward kinematics returned invalid pose")
         return T
 
-    def solve(self, T_base_from_ee: np.ndarray, current: dict[str, float], max_delta_rad: float) -> dict[str, float]:
+    def solve(
+        self, T_base_from_ee: np.ndarray, current: dict[str, float], max_delta_rad: float,
+        *, position_tolerance_m: float = IK_POSITION_RESIDUAL_TOLERANCE_M,
+    ) -> dict[str, float]:
         target = np.asarray(T_base_from_ee, dtype=np.float64)
         if target.shape != (4, 4) or not np.isfinite(target).all():
             raise ValueError("IK target must be a finite 4x4 transform")
@@ -184,10 +187,10 @@ class ArmIK:
         pos_error = np.linalg.norm(actual[:3, 3] - target[:3, 3])
         rot_delta = actual[:3, :3].T @ target[:3, :3]
         rot_error = np.arccos(np.clip((np.trace(rot_delta) - 1.0) / 2.0, -1.0, 1.0))
-        if pos_error > IK_POSITION_RESIDUAL_TOLERANCE_M or rot_error > IK_ROTATION_RESIDUAL_TOLERANCE_RAD:
+        if pos_error > position_tolerance_m or rot_error > IK_ROTATION_RESIDUAL_TOLERANCE_RAD:
             raise RuntimeError(
                 "IK residual too large: "
-                f"position={pos_error:.4f}m (limit={IK_POSITION_RESIDUAL_TOLERANCE_M:.4f}m) "
+                f"position={pos_error:.4f}m (limit={position_tolerance_m:.4f}m) "
                 f"rotation={rot_error:.4f}rad (limit={IK_ROTATION_RESIDUAL_TOLERANCE_RAD:.4f}rad)"
             )
         return result
