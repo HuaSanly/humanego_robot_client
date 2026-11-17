@@ -17,7 +17,7 @@
 - 客户端输出：两路 `640x480 RGB uint8`
 - 当前控制模式：`record_only`
 
-服务端使用的 hand frame 定义为：原点在标称闭合位置两指尖接触点中点；`+X` 从 JawBlock01 指向 JawBlock02，`+Y` 从夹爪底座指向指尖，`+Z` 按右手系确定。客户端通过 `robot.T_urdf_ee_from_hand` 在这个 hand frame 与 URDF 夹爪本体 link 之间转换。
+客户端的手坐标轴与 BRX 仿真的 TCP 经 `T_ALIGN_ARIA` 转换后的坐标轴一致。`+X` 从 JawBlock02 指向 JawBlock01，`+Y` 从夹爪底座指向指尖，`+Z` 按右手系确定。原点取标称闭合位置两指尖接触点中点。客户端通过 `robot.T_urdf_ee_from_hand` 在手坐标系与 URDF 夹爪底座坐标系之间转换。
 
 ## 启动前检查
 
