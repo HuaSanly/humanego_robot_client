@@ -39,6 +39,14 @@ robot:
     - [-0.9998120578, 0.0193855666, -0.0002210520, 0.0017882415]
     - [-0.0000036730, 0.0112127650, 0.9999371350, -0.0001681915]
     - [0.0, 0.0, 0.0, 1.0]
+  left_ee_frame: LinearclampinggripperJZ02_Link
+  # Left hand axes follow the left rail and fingers. +Z points toward the
+  # wrist camera side. The origin is 15 mm back from the nominal tips.
+  T_urdf_left_ee_from_hand:
+    - [0.1391467253, 0.9870800539, 0.0794427852, 0.1009543873]
+    - [-0.9902717752, 0.1386985414, 0.0111591122, 0.0141855973]
+    - [-0.0000036614, -0.0802227019, 0.9967769651, -0.0054416072]
+    - [0.0, 0.0, 0.0, 1.0]
   gripper_open_angle_rad: 0.8923
 
 control:
@@ -55,13 +63,17 @@ control:
   grasp_debounce_steps: 3
 
 episode:
-  # Enable after the running inference server has been updated to send done_prob.
-  enabled: false
+  enabled: true
   done_threshold: 0.99
   timeout_s: 120.0
   repeat_delay_s: null  # Set to e.g. 5.0 to repeat after a pause.
-  # After console bring-up, capture this value once the raised arms have settled.
-  home_joint_positions_rad: null
+  initial_pose:
+    # Rotation columns are right-hand +X forward, +Y left, +Z up in base_link.
+    # The left wrist mirrors the right. Each hand keeps its own starting position.
+    right_hand_rotation_in_base:
+      - [1.0, 0.0, 0.0]
+      - [0.0, 1.0, 0.0]
+      - [0.0, 0.0, 1.0]
   reset_max_speed_rad_s: 0.15
   reset_timeout_s: 45.0
   reset_tolerance_rad: 0.02

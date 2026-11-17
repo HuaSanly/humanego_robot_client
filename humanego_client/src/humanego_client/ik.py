@@ -22,10 +22,12 @@ WAIST_JOINTS = ("FoldingModularJoint02_Joint", "FoldingModularJoint03_Joint", "T
 WAIST_ZERO_POSITION = (0.0, 0.0, 0.0)
 RIGHT_ARM_JOINTS = ("ArmR02_Joint", "ArmR03_Joint", "ArmR04_Joint", "ArmR05_Joint",
                     "ArmR06_Joint", "ArmR07_Joint", "ArmR08_Joint")
+LEFT_ARM_JOINTS = ("ArmL02_Joint", "ArmL03_Joint", "ArmL04_Joint", "ArmL05_Joint",
+                   "ArmL06_Joint", "ArmL07_Joint", "ArmL08_Joint")
 MOTOR_COMMAND_INDEX = {
-    "ArmR02_Joint": 7, "ArmR03_Joint": 8, "ArmR04_Joint": 9,
-    "ArmR05_Joint": 10, "ArmR06_Joint": 16, "ArmR07_Joint": 17,
-    "ArmR08_Joint": 18,
+    name: index
+    for index, name in enumerate(WAIST_JOINTS + DAMIAO_JOINTS + FEETECH_JOINTS)
+    if name in LEFT_ARM_JOINTS or name in RIGHT_ARM_JOINTS
 }
 RIGHT_GRIPPER_COMMAND_INDEX = 20
 IK_POSITION_RESIDUAL_TOLERANCE_M = 0.12
@@ -108,12 +110,18 @@ def urdf_chain_elements(urdf_path: str, base_link: str, tip_link: str) -> list[s
     return elements
 
 
-class RightArmIK:
-    """URDF-based right-arm FK and IK kept entirely in the HumanEgo process."""
+class ArmIK:
+    """URDF-based FK and IK for one arm."""
 
-    def __init__(self, urdf_path: str, base_link: str, tip_link: str, active_joint_names: list[str]):
+    def __init__(
+        self, urdf_path: str, base_link: str, tip_link: str, active_joint_names,
+        *, side: str = "right",
+    ):
         from ikpy.chain import Chain
 
+        expected_joints = {"right": RIGHT_ARM_JOINTS, "left": LEFT_ARM_JOINTS}[side]
+        if len(active_joint_names) != len(expected_joints) or set(active_joint_names) != set(expected_joints):
+            raise ValueError(f"active_joint_names must name the seven {side} arm URDF joints")
         elements = urdf_chain_elements(urdf_path, base_link, tip_link)
         self.chain = Chain.from_urdf_file(urdf_path, base_elements=elements)
         self.link_names = [getattr(link, "name", "") for link in self.chain.links]
@@ -124,12 +132,10 @@ class RightArmIK:
         self.chain.links = self.chain.links[:tip_index + 1]
         self.chain._length = sum(link.length for link in self.chain.links)
         self.link_names = self.link_names[:tip_index + 1]
-        if len(active_joint_names) != len(RIGHT_ARM_JOINTS) or set(active_joint_names) != set(RIGHT_ARM_JOINTS):
-            raise ValueError("active_joint_names must name the seven right arm URDF joints")
         self.active_joint_names = list(active_joint_names)
         missing = sorted(set(self.active_joint_names) - set(self.link_names))
         if missing:
-            raise ValueError("right arm joints missing from IK chain: " + ", ".join(missing))
+            raise ValueError(f"{side} arm joints missing from IK chain: " + ", ".join(missing))
         self.active_indices = [self.link_names.index(name) for name in self.active_joint_names]
         self.chain.active_links_mask = np.asarray(
             [False] + [name in self.active_joint_names for name in self.link_names[1:]], dtype=bool
@@ -185,6 +191,13 @@ class RightArmIK:
                 f"rotation={rot_error:.4f}rad (limit={IK_ROTATION_RESIDUAL_TOLERANCE_RAD:.4f}rad)"
             )
         return result
+
+
+class RightArmIK(ArmIK):
+    """Right-arm kinematics for policy control."""
+
+    def __init__(self, urdf_path: str, base_link: str, tip_link: str, active_joint_names: list[str]):
+        super().__init__(urdf_path, base_link, tip_link, active_joint_names)
 
 
 class URDFFrameFK:

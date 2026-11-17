@@ -8,10 +8,16 @@ import time
 import numpy as np
 
 from .ik import RIGHT_GRIPPER_COMMAND_INDEX, joint_feedback_map, motor_positions_from_feedback
+from .ros_bridge import FeedbackUnavailable
+from .transforms import urdf_ee_target_from_hand, validate_transform
 
 
 LOG = logging.getLogger("humanego_client.episode")
 SETTLE_SAMPLES = 3
+POSE_WAYPOINT_RAD = math.radians(10)
+STARTUP_TCP_TOLERANCE_M = 0.01
+STARTUP_ROTATION_TOLERANCE_RAD = 0.06
+STARTUP_PATH_TCP_TOLERANCE_M = 0.02
 
 
 def _number(value, key, *, positive=False):
@@ -30,6 +36,7 @@ class EpisodeConfig:
     reset_max_speed_rad_s: float
     reset_timeout_s: float
     reset_tolerance_rad: float
+    right_hand_rotation_in_base: np.ndarray | None = None
 
     @classmethod
     def load(cls, values, control_mode, active_joint_names):
@@ -49,10 +56,22 @@ class EpisodeConfig:
         if not 0 <= threshold <= 1 or (delay is not None and delay < 0):
             raise ValueError("episode requires done_threshold in [0, 1] and repeat_delay_s >= 0")
         home = values.get("home_joint_positions_rad", {})
+        initial_pose = values.get("initial_pose")
+        right_rotation = None
+        if initial_pose is not None:
+            if not isinstance(initial_pose, dict) or "right_hand_rotation_in_base" not in initial_pose:
+                raise ValueError("episode.initial_pose must specify right_hand_rotation_in_base")
+            matrix = np.asarray(initial_pose["right_hand_rotation_in_base"], dtype=np.float64)
+            if matrix.shape != (3, 3):
+                raise ValueError("initial right-hand rotation must be a 3x3 matrix")
+            transform = np.eye(4)
+            transform[:3, :3] = matrix
+            right_rotation = validate_transform(transform, "right_hand_rotation_in_base")[:3, :3]
         if home is None:
             home = {}
         if not isinstance(home, dict) or (
-            (control_mode == "execute" or home) and set(home) != set(active_joint_names)
+            (home or (control_mode == "execute" and right_rotation is None))
+            and set(home) != set(active_joint_names)
         ):
             raise ValueError("episode.home_joint_positions_rad must specify the captured raised right-arm posture")
         return cls(
@@ -63,23 +82,30 @@ class EpisodeConfig:
             _number(values.get("reset_max_speed_rad_s", 0.15), "reset_max_speed_rad_s", positive=True),
             _number(values.get("reset_timeout_s", 45.0), "reset_timeout_s", positive=True),
             _number(values.get("reset_tolerance_rad", 0.02), "reset_tolerance_rad", positive=True),
+            right_rotation,
         )
 
 
-def capture_home_pose(bridge, joint_names, max_state_age):
-    """Read a stable pose after the operator has confirmed that both arms are raised."""
+def wait_for_stable_feedback(bridge, max_state_age, *, include_head=False):
     deadline = time.monotonic() + 10.0
     last_stamps = None
     stable_since = None
     low = high = None
+    last_error = None
     while time.monotonic() < deadline:
-        state = bridge.get_state(max_state_age, require_motor_timestamps=True)
+        try:
+            state = bridge.get_state(max_state_age, require_motor_timestamps=True)
+        except FeedbackUnavailable as exc:
+            last_error = exc
+            last_stamps = stable_since = low = high = None
+            time.sleep(0.05)
+            continue
         stamps = state["motor_feedback_at"]
         if last_stamps is None or all(stamps[name] > old for name, old in last_stamps.items()):
             last_stamps = stamps
             feedback = state["feedback"]
-            # Monitor both arms in command order, excluding the head and grippers.
-            positions = np.concatenate((feedback["damiao"], feedback["feetech"][2:8]))
+            feetech_start = 0 if include_head else 2
+            positions = np.concatenate((feedback["damiao"], feedback["feetech"][feetech_start:8]))
             now = min(stamps.values())
             low = positions if low is None else np.minimum(low, positions)
             high = positions if high is None else np.maximum(high, positions)
@@ -87,10 +113,61 @@ def capture_home_pose(bridge, joint_names, max_state_age):
                 stable_since = now
                 low = high = positions
             if now - stable_since >= 1.0:
-                joints = joint_feedback_map(feedback)
-                return {name: float(joints[name]) for name in joint_names}
+                return state
         time.sleep(0.05)
-    raise TimeoutError("both arms must be stable before capturing the raised posture")
+    raise TimeoutError("timed out waiting for stable robot feedback") from last_error
+
+
+def capture_home_pose(bridge, joint_names, max_state_age):
+    state = wait_for_stable_feedback(bridge, max_state_age)
+    joints = joint_feedback_map(state["feedback"])
+    return {name: float(joints[name]) for name in joint_names}
+
+
+def _pose_errors(actual, target):
+    position = np.linalg.norm(actual[:3, 3] - target[:3, 3])
+    delta = actual[:3, :3].T @ target[:3, :3]
+    angle = np.arccos(np.clip((np.trace(delta) - 1) / 2, -1, 1))
+    return position, angle
+
+
+def plan_initial_pose(arms, start, right_rotation, max_joint_delta):
+    """Solve both arms at the measured hand positions with mirrored wrist orientations."""
+    from scipy.spatial.transform import Rotation
+
+    # Reflect across the robot's sagittal plane and reverse the left hand's
+    # local X axis to keep its +Y along the fingers and its frame right-handed.
+    left_rotation = np.diag([1, -1, 1]) @ right_rotation @ np.diag([-1, 1, 1])
+    rotations = (right_rotation, left_rotation)
+    starts = [ik.forward(start) @ hand for ik, hand in arms]
+    final_poses = [pose.copy() for pose in starts]
+    for pose, rotation in zip(final_poses, rotations, strict=True):
+        pose[:3, :3] = rotation
+    turns = [
+        Rotation.from_matrix(pose[:3, :3].T @ target).as_rotvec()
+        for pose, target in zip(starts, rotations, strict=True)
+    ]
+    steps = max(1, math.ceil(max(np.linalg.norm(turn) for turn in turns) / POSE_WAYPOINT_RAD))
+    seed = start.copy()
+    path = []
+    for step in range(1, steps + 1):
+        targets = {}
+        for (ik, hand), pose, turn in zip(arms, starts, turns, strict=True):
+            target = pose.copy()
+            target[:3, :3] = pose[:3, :3] @ Rotation.from_rotvec(turn * (step / steps)).as_matrix()
+            solved = ik.solve(urdf_ee_target_from_hand(target, hand), seed, max_joint_delta)
+            actual = ik.forward({**seed, **solved}) @ hand
+            position_error, rotation_error = _pose_errors(actual, target)
+            if position_error > STARTUP_TCP_TOLERANCE_M or rotation_error > STARTUP_ROTATION_TOLERANCE_RAD:
+                raise RuntimeError(
+                    f"initial pose cannot be reached for {ik.active_joint_names[0]} "
+                    f"at waypoint {step}/{steps}, TCP error={position_error:.3f} m, "
+                    f"rotation error={rotation_error:.3f} rad"
+                )
+            targets.update(solved)
+        seed.update(targets)
+        path.append(targets)
+    return path, final_poses
 
 
 def _step_toward(current, target, max_step):
@@ -99,14 +176,17 @@ def _step_toward(current, target, max_step):
     return target if distance <= max_step else current + delta * (max_step / distance)
 
 
-def reset_arm(bridge, ik, safety, hand_transform, episode, *, period, max_state_age, open_angle):
-    """Return the right arm to its configured posture, then open and verify the gripper."""
-    names = ik.active_joint_names
-    home = np.array([episode.home_joint_positions_rad[name] for name in names])
-    limits = np.array([ik.joint_limits[name] for name in names])
-    if np.any(home < limits[:, 0]) or np.any(home > limits[:, 1]):
-        raise ValueError("reset posture exceeds right-arm URDF limits")
-    if not math.isfinite(open_angle) or open_angle <= 0:
+def move_arms(
+    bridge, arms, safety, episode, joint_path, *, period, max_state_age,
+    open_angle=None, expected_start=None, startup_poses=None,
+):
+    """Follow a checked joint path and optionally open the right gripper at the end."""
+    names = [name for ik, _ in arms for name in ik.active_joint_names]
+    limits = np.array([ik.joint_limits[name] for ik, _ in arms for name in ik.active_joint_names])
+    goals = np.array([[point[name] for name in names] for point in joint_path])
+    if not np.isfinite(goals).all() or np.any(goals < limits[:, 0]) or np.any(goals > limits[:, 1]):
+        raise ValueError("arm posture exceeds URDF joint limits")
+    if open_angle is not None and (not math.isfinite(open_angle) or open_angle <= 0):
         raise ValueError("invalid gripper open angle")
 
     deadline = time.monotonic() + episode.reset_timeout_s
@@ -116,22 +196,38 @@ def reset_arm(bridge, ik, safety, hand_transform, episode, *, period, max_state_
     feedback = state["feedback"]
     values = joint_feedback_map(feedback)
     commanded = np.array([values[name] for name in names])
+    if expected_start is not None:
+        expected = np.array([expected_start[name] for name in names])
+        if np.any(np.abs(commanded - expected) > tolerance):
+            raise RuntimeError("arms moved while planning the initial posture")
     grip_target = float(feedback["feetech"][9])
 
-    # Check the intended path before movement and recheck each command against live feedback.
-    previous_pose = ik.forward(values) @ hand_transform
-    sample_count = max(1, math.ceil(np.max(np.abs(home - commanded)) / 0.02))
-    for fraction in np.linspace(0, 1, sample_count + 1)[1:]:
-        sample = commanded + fraction * (home - commanded)
-        if np.any(sample < limits[:, 0]) or np.any(sample > limits[:, 1]):
-            raise ValueError("reset path exceeds right-arm URDF limits")
-        pose = ik.forward({**values, **dict(zip(names, sample, strict=True))}) @ hand_transform
-        safety.validate_motion_target(pose, previous_pose)
-        previous_pose = pose
+    previous = commanded
+    previous_poses = [ik.forward(values) @ hand for ik, hand in arms]
+    for goal in goals:
+        sample_count = max(1, math.ceil(np.max(np.abs(goal - previous)) / 0.02))
+        for fraction in np.linspace(0, 1, sample_count + 1)[1:]:
+            sample = previous + fraction * (goal - previous)
+            if np.any(sample < limits[:, 0]) or np.any(sample > limits[:, 1]):
+                raise ValueError("arm path exceeds URDF joint limits")
+            sample_values = {**values, **dict(zip(names, sample, strict=True))}
+            next_poses = [ik.forward(sample_values) @ hand for ik, hand in arms]
+            for next_pose, previous_pose in zip(next_poses, previous_poses, strict=True):
+                safety.validate_motion_target(next_pose, previous_pose)
+            if startup_poses is not None and any(
+                np.linalg.norm(pose[:3, 3] - start[:3, 3]) > STARTUP_PATH_TCP_TOLERANCE_M
+                for pose, start in zip(next_poses, startup_poses, strict=True)
+            ):
+                raise RuntimeError("initial posture path moves a TCP too far from its starting position")
+            previous_poses = next_poses
+        previous = goal
 
     arm_samples = grip_samples = 0
     last_stamps = state["motor_feedback_at"]
-    opening = False
+    goal_index = 0
+    home = goals[-1]
+    first_command = True
+    max_joint_delta = float(safety.config["max_joint_delta_rad"])
     while time.monotonic() < deadline:
         tick = time.monotonic()
         state = bridge.get_state(max_state_age, require_motor_timestamps=True)
@@ -145,15 +241,29 @@ def reset_arm(bridge, ik, safety, hand_transform, episode, *, period, max_state_
         feedback = state["feedback"]
         values = joint_feedback_map(feedback)
         measured = np.array([values[name] for name in names])
+        measured_poses = [ik.forward(values) @ hand for ik, hand in arms]
         grip_measured = float(feedback["feetech"][9])
         arm_at_home = np.all(np.abs(measured - home) <= tolerance)
-        if opening and not arm_at_home:
-            raise RuntimeError("right arm left the reset posture while opening the gripper")
-        arm_samples = arm_samples + 1 if arm_at_home and np.array_equal(commanded, home) else 0
+        at_command = np.all(np.abs(measured - commanded) <= tolerance)
+        if first_command and expected_start is not None and not at_command:
+            raise RuntimeError("arms moved before starting the initial posture")
+        if arm_samples >= SETTLE_SAMPLES and not arm_at_home:
+            raise RuntimeError("arm left home while opening the gripper")
+        at_final_goal = goal_index == len(goals) - 1 and np.array_equal(commanded, home)
+        if startup_poses is not None:
+            errors = [_pose_errors(pose, goal) for pose, goal in zip(measured_poses, startup_poses, strict=True)]
+            if any(distance > STARTUP_PATH_TCP_TOLERANCE_M for distance, _ in errors):
+                raise RuntimeError("measured TCP moved too far from its starting position")
+            arm_at_home = arm_at_home and all(
+                distance <= STARTUP_TCP_TOLERANCE_M and angle <= STARTUP_ROTATION_TOLERANCE_RAD
+                for distance, angle in errors
+            )
+        arm_samples = arm_samples + 1 if arm_at_home and at_final_goal else 0
 
         if arm_samples >= SETTLE_SAMPLES:
-            if not opening:
-                opening = True
+            if open_angle is None:
+                return
+            if arm_samples == SETTLE_SAMPLES:
                 LOG.info("RESET_ARM_REACHED opening_gripper=true")
             grip_at_target = grip_target == open_angle and abs(grip_measured - open_angle) <= tolerance
             grip_samples = grip_samples + 1 if grip_at_target else 0
@@ -161,19 +271,23 @@ def reset_arm(bridge, ik, safety, hand_transform, episode, *, period, max_state_
                 return
             if abs(grip_measured - grip_target) <= tolerance:
                 grip_target = float(_step_toward(grip_target, open_angle, max_step))
-        elif np.all(np.abs(measured - commanded) <= tolerance):
-            commanded = _step_toward(commanded, home, max_step)
+        elif at_command:
+            if np.array_equal(commanded, goals[goal_index]) and goal_index < len(goals) - 1:
+                goal_index += 1
+            commanded = _step_toward(commanded, goals[goal_index], max_step)
 
         targets = dict(zip(names, commanded, strict=True))
-        max_joint_delta = float(safety.config["max_joint_delta_rad"])
         if np.any(np.abs(commanded - measured) > max_joint_delta):
-            raise ValueError("reset command exceeds the configured joint delta limit")
-        target_pose = ik.forward({**values, **targets}) @ hand_transform
-        safety.validate_motion_target(target_pose, ik.forward(values) @ hand_transform)
+            raise ValueError("arm command exceeds the configured joint delta limit")
+        target_values = {**values, **targets}
+        for (ik, hand), measured_pose in zip(arms, measured_poses, strict=True):
+            safety.validate_motion_target(ik.forward(target_values) @ hand, measured_pose)
         command = motor_positions_from_feedback(feedback, targets)
-        command[RIGHT_GRIPPER_COMMAND_INDEX] = grip_target
+        if open_angle is not None:
+            command[RIGHT_GRIPPER_COMMAND_INDEX] = grip_target
         if time.monotonic() >= deadline:
             break
         bridge.send_command(command, "execute")
+        first_command = False
         time.sleep(max(0, period - (time.monotonic() - tick)))
-    raise TimeoutError("reset timed out waiting for right-arm and gripper feedback")
+    raise TimeoutError("arm motion timed out waiting for feedback at the target")

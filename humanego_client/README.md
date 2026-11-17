@@ -21,13 +21,15 @@ The environment pins Python 3.12.15, PyTorch 2.7.1, torchvision 0.22.1, and the 
 
 Start the ROS adapter first with `roslaunch humanego_ros_adapter adapter.launch`, then run `launch/humanego_client.sh` from a second terminal. Do not launch `camera_stereo.launch`: the client process owns `/dev/video0` and reads the packed USB stream directly. Missing calibration values deliberately prevent startup.
 
-## Episode completion and reset
+## Initial pose and episode reset
 
-After updating and restarting the inference server and ROS adapter, complete console bring-up and confirm both arms have moved to their raised starting posture. Before running inference, run `./launch/humanego_client.sh --capture-home-pose` from this directory. The command reads both arms until stable and prints the measured right-arm angles. Copy the result into the `episode` section of `config/client.yaml`, then set `episode.enabled: true`.
+Complete console bring-up and let both arms reach the raised posture before starting the client in `execute` mode. With `episode.initial_pose` configured, the client connects to the inference server, waits for steady feedback from the head and both arms and plans the wrist rotations before requesting an action. Each arm uses its own measured starting TCP position. The columns of `right_hand_rotation_in_base` specify the right-hand axes in `base_link`. The defaults are +X forward, +Y left and +Z up. The left wrist mirrors this pose across the robot's midline. The plan is checked against the joint and Cartesian limits before the arms move.
 
 The client drains valid actions from the final chunk when its `done_prob` reaches `done_threshold` (default 0.99). At `timeout_s` (default 120), it stops sending policy actions and clears the queue.
 
-In `execute` mode, reset returns the seven right-arm joints to the saved raised posture and opens the gripper after the arm settles. The configured speed limits the position target increments. Validate the return path for the robot and workcell before using it on hardware. In `record_only`, the client skips physical reset.
+The client keeps the joint targets reached during startup and returns both arms to those same targets on episode completion or timeout. It opens the right gripper after both arms settle. The configured reset speed and timeout also apply to the startup motion. `record_only` observes the current physical posture and sends no startup or reset motion.
+
+For configurations using a saved right-arm home, omit `initial_pose` and set `home_joint_positions_rad` from `./launch/humanego_client.sh --capture-home-pose`.
 
 Keep `repeat_delay_s: null` to exit after reset, or set a delay in seconds to repeat. The server clears episode state before the next observation. The operator can use the delay to prepare the scene for the next round.
 

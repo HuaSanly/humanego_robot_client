@@ -8,17 +8,27 @@ import numpy as np
 import zmq
 
 
+class FeedbackUnavailable(TimeoutError):
+    """The adapter cannot provide a fresh robot state yet."""
+
+
 class RosBridgeClient:
     """ZeroMQ client for a ROS-side adapter; no ROS imports enter this environment."""
 
     def __init__(self, endpoint: str, timeout_ms: int = 100):
         self.context = zmq.Context.instance()
-        self.socket = self.context.socket(zmq.REQ)
-        self.socket.setsockopt(zmq.LINGER, 0)
-        self.socket.setsockopt(zmq.RCVTIMEO, timeout_ms)
-        self.socket.setsockopt(zmq.SNDTIMEO, timeout_ms)
-        self.socket.connect(endpoint)
+        self.endpoint = endpoint
+        self.timeout_ms = timeout_ms
+        self.socket = self._open_socket()
         self.sequence = 0
+
+    def _open_socket(self):
+        socket = self.context.socket(zmq.REQ)
+        socket.setsockopt(zmq.LINGER, 0)
+        socket.setsockopt(zmq.RCVTIMEO, self.timeout_ms)
+        socket.setsockopt(zmq.SNDTIMEO, self.timeout_ms)
+        socket.connect(self.endpoint)
+        return socket
 
     def _request(self, operation: str, **payload):
         self.sequence += 1
@@ -28,11 +38,18 @@ class RosBridgeClient:
             self.socket.send_json(request)
             reply = self.socket.recv_json()
         except zmq.error.Again as exc:
+            if operation == "get_state":
+                self.socket.close(linger=0)
+                self.socket = self._open_socket()
+                raise FeedbackUnavailable("ROS bridge get_state timed out") from exc
             raise TimeoutError(f"ROS bridge {operation} timed out") from exc
         if reply.get("id") != request["id"]:
             raise RuntimeError("ROS bridge response ID mismatch")
         if not reply.get("ok", False):
-            raise RuntimeError(f"ROS bridge rejected {operation}: {reply.get('error', 'unknown error')}")
+            message = f"ROS bridge rejected {operation}: {reply.get('error', 'unknown error')}"
+            if operation == "get_state":
+                raise FeedbackUnavailable(message)
+            raise RuntimeError(message)
         return reply
 
     def get_state(self, max_age_s: float, *, require_motor_timestamps: bool = False) -> dict:
@@ -41,7 +58,7 @@ class RosBridgeClient:
         now = time.monotonic()
         stamp = float(state["captured_at_monotonic"])
         if now - stamp > max_age_s or stamp > now + 0.01:
-            raise TimeoutError("ROS robot state is stale or from an incompatible monotonic clock")
+            raise FeedbackUnavailable("ROS robot state is stale or from an incompatible monotonic clock")
         feedback = {name: np.asarray(state[name], dtype=np.float64) for name in ("damiao", "feetech")}
         expected = {"damiao": 8, "feetech": 10}
         for name, positions in feedback.items():
@@ -58,7 +75,7 @@ class RosBridgeClient:
                     or not math.isfinite(captured_at)
                     or not -0.01 <= now - captured_at <= max_age_s
                 ):
-                    raise TimeoutError(f"ROS {name} feedback is stale or from an incompatible monotonic clock")
+                    raise FeedbackUnavailable(f"ROS {name} feedback is stale or from an incompatible monotonic clock")
             result["motor_feedback_at"] = motor_stamps
         return result
 

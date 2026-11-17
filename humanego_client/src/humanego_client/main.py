@@ -10,8 +10,16 @@ from .action_safety import ActionSafety
 from .camera import USBStereoCamera
 from .cli import apply_control_mode, parse_args
 from .config import load_calibrations, load_config, load_yaml
-from .episode import EpisodeConfig, capture_home_pose, reset_arm
-from .ik import RightArmIK, URDFFrameFK, joint_feedback_map, motor_command_from_feedback, solve_ik_with_logging
+from .episode import EpisodeConfig, capture_home_pose, move_arms, plan_initial_pose, wait_for_stable_feedback
+from .ik import (
+    LEFT_ARM_JOINTS,
+    ArmIK,
+    RightArmIK,
+    URDFFrameFK,
+    joint_feedback_map,
+    motor_command_from_feedback,
+    solve_ik_with_logging,
+)
 from .remote import connect_remote
 from .ros_bridge import RosBridgeClient
 from .runtime import RemoteChunkRunner
@@ -123,10 +131,9 @@ def run(config_path: str, control_mode: str | None = None):
     robot_cfg = config["robot"]
     control = config["control"]
     episode = EpisodeConfig.load(config.get("episode"), control["mode"], robot_cfg["active_joint_names"])
+    max_state_age = float(config["ipc"]["max_state_age_s"])
     camera_cfg = load_yaml(config["camera_config"])
     stereo, hand_eye = load_calibrations(config["calibration_dir"])
-    camera = USBStereoCamera(camera_cfg, stereo)
-    bridge = RosBridgeClient(config["ipc"]["endpoint"], int(config["ipc"]["timeout_ms"]))
     T_urdf_ee_from_hand = validate_transform(
         robot_cfg["T_urdf_ee_from_hand"], "T_urdf_ee_from_hand"
     )
@@ -138,7 +145,19 @@ def run(config_path: str, control_mode: str | None = None):
     T_optical_from_urdf_camera = validate_transform(
         hand_eye["T_optical_from_urdf_camera"], "T_optical_from_urdf_camera"
     )
-    remote = runner = None
+    arms = [(ik, T_urdf_ee_from_hand)]
+    initial_rotation = None
+    if episode is not None and control["mode"] == "execute":
+        initial_rotation = episode.right_hand_rotation_in_base
+        if initial_rotation is not None:
+            left_ik = ArmIK(
+                robot_cfg["urdf_path"], robot_cfg["base_frame"], robot_cfg["left_ee_frame"],
+                LEFT_ARM_JOINTS, side="left",
+            )
+            left_hand = validate_transform(robot_cfg["T_urdf_left_ee_from_hand"], "T_urdf_left_ee_from_hand")
+            arms.append((left_ik, left_hand))
+    bridge = RosBridgeClient(config["ipc"]["endpoint"], int(config["ipc"]["timeout_ms"]))
+    remote = runner = camera = None
     safety = None
     period = 1.0 / float(control["action_hz"])
     stop_reason = "normal"
@@ -163,8 +182,24 @@ def run(config_path: str, control_mode: str | None = None):
             float(control["action_hz"]),
             float(config["server"]["action_timeout_s"]),
         )
-        if episode is not None and control["mode"] == "execute":
-            bridge.get_state(float(config["ipc"]["max_state_age_s"]), require_motor_timestamps=True)
+        home = episode.home_joint_positions_rad if episode is not None else None
+        if initial_rotation is not None:
+            LOG.info("INITIAL_POSE_WAIT waiting_for=stable_head_and_arm_feedback")
+            state = wait_for_stable_feedback(bridge, max_state_age, include_head=True)
+            start = joint_feedback_map(state["feedback"])
+            path, startup_poses = plan_initial_pose(arms, start, initial_rotation, float(control["max_joint_delta_rad"]))
+            LOG.info("INITIAL_POSE_START waypoints=%d", len(path))
+            move_arms(
+                bridge, arms, ActionSafety(control, np.eye(4)), episode, path,
+                period=period, max_state_age=max_state_age, expected_start=start, startup_poses=startup_poses,
+            )
+            home = path[-1]
+            LOG.info("INITIAL_POSE_COMPLETE")
+        elif episode is not None and control["mode"] == "execute":
+            bridge.get_state(max_state_age, require_motor_timestamps=True)
+        # Open the stream after the startup move so the first observation cannot
+        # pick up queued images captured before the arms settled.
+        camera = USBStereoCamera(camera_cfg, stereo)
         round_index = 1
         while True:
             runner = RemoteChunkRunner(remote, config["server"], config["server"]["task"], control["mode"], episode=episode)
@@ -187,9 +222,9 @@ def run(config_path: str, control_mode: str | None = None):
             else:
                 LOG.info("RESET_START round=%d", round_index)
                 try:
-                    reset_arm(
-                        bridge, ik, safety, T_urdf_ee_from_hand, episode, period=period,
-                        max_state_age=float(config["ipc"]["max_state_age_s"]),
+                    move_arms(
+                        bridge, arms, safety, episode, [home], period=period,
+                        max_state_age=max_state_age,
                         open_angle=float(robot_cfg["gripper_open_angle_rad"]),
                     )
                 except Exception:
@@ -224,7 +259,8 @@ def run(config_path: str, control_mode: str | None = None):
             except Exception:
                 LOG.exception("error closing remote session")
         bridge.close()
-        camera.close()
+        if camera is not None:
+            camera.close()
 
 
 def main():
