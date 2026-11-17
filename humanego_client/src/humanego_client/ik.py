@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 
 import numpy as np
@@ -165,6 +166,19 @@ class ArmIK:
         if target.shape != (4, 4) or not np.isfinite(target).all():
             raise ValueError("IK target must be a finite 4x4 transform")
         seed = self._seed(current)
+        for name, index in zip(self.active_joint_names, self.active_indices):
+            low, high = self.joint_limits[name]
+            measured = seed[index]
+            if measured < low:
+                seed[index] = math.nextafter(low, high)
+            elif measured > high:
+                seed[index] = math.nextafter(high, low)
+            else:
+                continue
+            LOG.debug(
+                "IK_SEED_CLAMPED joint=%s measured_rad=%.6f seed_rad=%.6f limits_rad=[%.6f, %.6f]",
+                name, measured, seed[index], low, high,
+            )
         solved = self.chain.inverse_kinematics_frame(target, initial_position=seed, orientation_mode="all")
         result = {}
         for name, index in zip(self.active_joint_names, self.active_indices):

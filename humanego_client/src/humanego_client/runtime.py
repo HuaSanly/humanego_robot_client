@@ -13,7 +13,7 @@ from lerobot.inference import ChunkRuntime, ExecutionMode, ObservationSnapshot
 from lerobot.remote_inference.client import RequestCancelled
 from lerobot.remote_inference.protocol import ErrorCode, ProtocolError
 
-from .remote import connect_remote
+from .remote import CHUNK_MERGE, connect_remote
 
 
 LOG = logging.getLogger("humanego_client.runtime")
@@ -40,7 +40,7 @@ class RemoteChunkRunner:
             max_observation_age_s=float(config["max_observation_age_s"]),
             action_timeout_s=float(config["action_timeout_s"]),
             startup_timeout_s=float(config["startup_timeout_s"]),
-            chunk_merge="append",
+            chunk_merge=CHUNK_MERGE,
             clock=lambda: self.runtime_now,
         )
         self.runtime.generation = client.generation
@@ -67,6 +67,7 @@ class RemoteChunkRunner:
         self.chunks_received = 0
         self.actions_received = 0
         self.actions_added = 0
+        self.actions_replaced = 0
         self.actions_popped = 0
         self.actions_expired = 0
         self.actions_abandoned = 0
@@ -98,6 +99,8 @@ class RemoteChunkRunner:
         with self.runtime.lock:
             if self.runtime.pending is request:
                 self.runtime.pending = None
+                # A fresh observation may retry from the same motion cursor.
+                self.runtime._last_anchor = None
 
     def _accept_chunk(self, request, result):
         # Use one timestamp for the age check here and inside ChunkRuntime.
@@ -107,23 +110,31 @@ class RemoteChunkRunner:
         queue_before = self.runtime.queue.qsize()
         received = len(result.canonical_actions)
         pending_matches = self.runtime.pending is request and self.runtime.generation == request.generation
+        trimmed = 0
+        unusable = False
         if expired:
             self._discard_request(request)
             self.retrying_timeout = True
             accepted = False
         else:
             accepted = self.runtime.accept(request, result, task_version=0)
+            trimmed = self.runtime.last_accept.get("trimmed_actions", 0)
+            unusable = self.runtime.last_accept.get("rejection") == "no usable aligned suffix"
             if accepted:
                 self.retrying_timeout = False
         queue_after = self.runtime.queue.qsize()
-        added = queue_after - queue_before if accepted else 0
+        added = queue_after if accepted else 0
+        replaced = queue_before if accepted else 0
         self.chunks_received += 1
         self.actions_received += received
         self.actions_added += added
+        self.actions_replaced += replaced
         reason = "accepted"
         if not accepted:
             if expired:
                 reason = "observation_expired"
+            elif unusable:
+                reason = "no_usable_aligned_suffix"
             elif self.runtime.failure:
                 reason = self.runtime.failure
             elif not pending_matches:
@@ -133,19 +144,22 @@ class RemoteChunkRunner:
             else:
                 reason = "queue_merge_rejected"
         LOG.log(
-            logging.INFO if accepted else logging.WARNING if expired else logging.ERROR,
-            "CHUNK_RX req=%s elapsed=%.0fms obs_age=%.0fms received=%d added=%d rejected=%d queue=%d->%d result=%s",
+            logging.INFO if accepted else logging.WARNING if expired or unusable else logging.ERROR,
+            "CHUNK_RX req=%s elapsed=%.0fms obs_age=%.0fms received=%d added=%d rejected=%d "
+            "trimmed=%d replaced=%d queue=%d->%d result=%s",
             request.request_id[:8],
             (now - (self.sent_at if self.sent_at is not None else request.submitted_at)) * 1000,
             age * 1000,
             received,
             added,
             received - added,
+            trimmed,
+            replaced,
             queue_before,
             queue_after,
             reason,
         )
-        if not accepted and not expired:
+        if not accepted and not (expired or unusable):
             raise RuntimeError(f"action chunk rejected: {reason}")
         return accepted
 
@@ -223,6 +237,7 @@ class RemoteChunkRunner:
             and self.runtime.should_request()
         ):
             snapshot = ObservationSnapshot(features, captured_at, self.task, observation_id=uuid.uuid4().hex)
+            snapshot = self.runtime.anchor_observation(snapshot)
             self.request = self.runtime.begin(snapshot)
             if self.request is not None:
                 reason = "refill" if self.actions_added else "startup"
@@ -336,7 +351,9 @@ class RemoteChunkRunner:
                             queue._task_queue = queue._task_queue[offset:]
                         queue._provenance_queue = queue._provenance_queue[offset:]
                         queue.last_index = 0
-                        queue._cursor += dropped
+                        # Only committed endpoints advance the aligned cursor.
+                        if dropped == len(remaining_provenance) and runtime.pending is None:
+                            runtime._last_anchor = None
         if dropped:
             LOG.log(
                 logging.WARNING if self.actions_expired == 0 else logging.DEBUG,
@@ -395,11 +412,13 @@ class RemoteChunkRunner:
         self._log_observation_sent()
         remaining = self.runtime.queue.qsize()
         # Runtime faults can clear the accepted queue internally before teardown.
-        cleared_runtime = self.actions_added - self.actions_popped - self.actions_expired - remaining
+        cleared_runtime = (
+            self.actions_added - self.actions_popped - self.actions_expired - self.actions_replaced - remaining
+        )
         self.runtime.invalidate(held=True)
         self.executor.shutdown(wait=False, cancel_futures=True)
         LOG.info(
-            "STOP reason=%r obs_sent=%d chunks=%d received=%d added=%d rejected=%d expired=%d "
+            "STOP reason=%r obs_sent=%d chunks=%d received=%d added=%d rejected=%d expired=%d replaced=%d "
             "cleared_runtime=%d cleared_on_stop=%d popped=%d %s=%d",
             reason,
             self.observations_sent,
@@ -408,6 +427,7 @@ class RemoteChunkRunner:
             self.actions_added,
             self.actions_received - self.actions_added,
             self.actions_expired,
+            self.actions_replaced,
             cleared_runtime,
             remaining,
             self.actions_popped,

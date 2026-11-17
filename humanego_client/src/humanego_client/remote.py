@@ -13,6 +13,7 @@ from lerobot.remote_inference.protocol import ErrorCode, MessageType, ProtocolEr
 
 _action_metadata = ContextVar("humanego_action_metadata", default=None)
 LOG = logging.getLogger("humanego_client.remote")
+CHUNK_MERGE = "aligned"
 
 
 class ObservationTransport:
@@ -81,7 +82,7 @@ def connect_remote(config: dict, task: str):
         endpoint=network,
         deployment=deployment,
         semantics=semantics,
-        chunk_merge="append",
+        chunk_merge=CHUNK_MERGE,
         max_observation_age_s=float(config["max_observation_age_s"]),
         handshake_timeout_s=float(config["handshake_timeout_s"]),
         action_timeout_s=float(config["action_timeout_s"]),
