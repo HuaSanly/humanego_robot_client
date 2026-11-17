@@ -146,20 +146,20 @@ def run(config_path: str, control_mode: str | None = None):
         hand_eye["T_optical_from_urdf_camera"], "T_optical_from_urdf_camera"
     )
     arms = [(ik, T_urdf_ee_from_hand)]
-    initial_rotation = None
-    if episode is not None and control["mode"] == "execute":
-        initial_rotation = episode.right_hand_rotation_in_base
-        if initial_rotation is not None:
-            left_ik = ArmIK(
-                robot_cfg["urdf_path"], robot_cfg["base_frame"], robot_cfg["left_ee_frame"],
-                LEFT_ARM_JOINTS, side="left",
-            )
-            left_hand = validate_transform(robot_cfg["T_urdf_left_ee_from_hand"], "T_urdf_left_ee_from_hand")
-            arms.append((left_ik, left_hand))
+    initialize_arms = (
+        episode is not None and control["mode"] == "execute"
+        and (episode.face_each_other or episode.right_hand_rotation_in_base is not None)
+    )
+    if initialize_arms:
+        left_ik = ArmIK(
+            robot_cfg["urdf_path"], robot_cfg["base_frame"], robot_cfg["left_ee_frame"],
+            LEFT_ARM_JOINTS, side="left",
+        )
+        left_hand = validate_transform(robot_cfg["T_urdf_left_ee_from_hand"], "T_urdf_left_ee_from_hand")
+        arms.append((left_ik, left_hand))
     bridge = RosBridgeClient(config["ipc"]["endpoint"], int(config["ipc"]["timeout_ms"]))
     remote = runner = camera = None
     safety = None
-    period = 1.0 / float(control["action_hz"])
     stop_reason = "normal"
     try:
         LOG.info(
@@ -183,17 +183,17 @@ def run(config_path: str, control_mode: str | None = None):
             float(config["server"]["action_timeout_s"]),
         )
         home = episode.home_joint_positions_rad if episode is not None else None
-        if initial_rotation is not None:
+        startup_poses = None
+        if initialize_arms:
             LOG.info("INITIAL_POSE_WAIT waiting_for=stable_head_and_arm_feedback")
             state = wait_for_stable_feedback(bridge, max_state_age, include_head=True)
             start = joint_feedback_map(state["feedback"])
-            path, startup_poses = plan_initial_pose(arms, start, initial_rotation, float(control["max_joint_delta_rad"]))
-            LOG.info("INITIAL_POSE_START waypoints=%d", len(path))
+            home, startup_poses = plan_initial_pose(arms, start, episode)
+            LOG.info("INITIAL_POSE_START sending one bilateral joint target")
             move_arms(
-                bridge, arms, ActionSafety(control, np.eye(4)), episode, path,
-                period=period, max_state_age=max_state_age, expected_start=start, startup_poses=startup_poses,
+                bridge, arms, ActionSafety(control, np.eye(4)), episode, home,
+                max_state_age=max_state_age, expected_start=start, startup_poses=startup_poses,
             )
-            home = path[-1]
             LOG.info("INITIAL_POSE_COMPLETE")
         elif episode is not None and control["mode"] == "execute":
             bridge.get_state(max_state_age, require_motor_timestamps=True)
@@ -223,9 +223,10 @@ def run(config_path: str, control_mode: str | None = None):
                 LOG.info("RESET_START round=%d", round_index)
                 try:
                     move_arms(
-                        bridge, arms, safety, episode, [home], period=period,
+                        bridge, arms, safety, episode, home,
                         max_state_age=max_state_age,
                         open_angle=float(robot_cfg["gripper_open_angle_rad"]),
+                        startup_poses=startup_poses,
                     )
                 except Exception:
                     LOG.exception("RESET_FAILED round=%d", round_index)

@@ -50,7 +50,7 @@ class ActionSafety:
         self.previous_position = T_base_from_hand[:3, 3].copy()
         return T_base_from_hand, float(self.gripper_closed)
 
-    def validate_motion_target(self, target: np.ndarray, current: np.ndarray):
+    def validate_workspace_target(self, target: np.ndarray):
         if self.closed:
             raise RuntimeError("action safety is latched stopped")
         pos = target[:3, 3]
@@ -63,6 +63,10 @@ class ActionSafety:
                 f"target_m={np.round(pos, 4).tolist()} "
                 f"bounds_m={np.round(low, 4).tolist()}..{np.round(high, 4).tolist()}"
             )
+
+    def validate_motion_target(self, target: np.ndarray, current: np.ndarray):
+        self.validate_workspace_target(target)
+        pos = target[:3, 3]
         current_T = validate_transform(current, "current_hand_transform")
         current_position = current_T[:3, 3]
         max_step = float(self.config["max_position_step_m"])
