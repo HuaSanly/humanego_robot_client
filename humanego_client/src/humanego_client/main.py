@@ -43,6 +43,7 @@ def run(config_path: str, control_mode: str | None = None):
     control = config["control"]
     period = 1.0 / float(control["action_hz"])
     next_tick = time.monotonic()
+    stop_reason = "normal"
     try:
         LOG.info(
             "connecting remote endpoint=%s deployment=%s task=%s",
@@ -58,7 +59,7 @@ def run(config_path: str, control_mode: str | None = None):
                 config["server"].get("endpoint", "<server config>"),
             )
             raise
-        runner = RemoteChunkRunner(remote, config["server"], config["server"]["task"])
+        runner = RemoteChunkRunner(remote, config["server"], config["server"]["task"], control["mode"])
         LOG.info(
             "connected; control mode=%s action_hz=%.2f action_timeout_s=%.2f",
             control["mode"],
@@ -80,11 +81,12 @@ def run(config_path: str, control_mode: str | None = None):
                 camera.left_rectification_rotation,
             )
             safety.update_camera_transform(T_rectified_optical_from_base)
-            LOG.debug(
-                "camera frame updated frame=%s optical_origin_base_m=%s",
-                hand_eye["urdf_camera_frame"],
-                np.round(T_base_from_camera_link[:3, 3], 4).tolist(),
-            )
+            if LOG.isEnabledFor(logging.DEBUG):
+                LOG.debug(
+                    "camera frame updated frame=%s optical_origin_base_m=%s",
+                    hand_eye["urdf_camera_frame"],
+                    np.round(T_base_from_camera_link[:3, 3], 4).tolist(),
+                )
             T_base_from_ee = ik.forward(joint_values)
             T_base_from_hand = T_base_from_ee @ T_urdf_ee_from_hand
             gripper = float(np.clip(1.0 - feedback_state["feedback"]["feetech"][9] /
@@ -96,7 +98,6 @@ def run(config_path: str, control_mode: str | None = None):
                 "observation.state": state_vec,
             }
             runner.request_if_needed(features, frame["captured_at"])
-            runner.log_queue_summary()
             now = time.monotonic()
             if now >= next_tick:
                 action = runner.pop_action()
@@ -107,7 +108,7 @@ def run(config_path: str, control_mode: str | None = None):
                     except Exception:
                         LOG.exception("action safety rejected action=%d", action_index)
                         raise
-                    LOG.info(
+                    LOG.debug(
                         "action accepted index=%d grasp=%.3f",
                         action_index,
                         grasp,
@@ -124,15 +125,17 @@ def run(config_path: str, control_mode: str | None = None):
                                                           float(robot_cfg["gripper_open_angle_rad"]))
                     try:
                         bridge.send_command(command, control["mode"])
-                    except Exception:
+                    except Exception as exc:
                         LOG.exception(
-                            "command send failed action=%d mode=%s motor_count=%d",
+                            "COMMAND_FAILED action=%d mode=%s ack=%s motor_count=%d",
                             action_index,
                             control["mode"],
+                            "unknown" if isinstance(exc, TimeoutError) else "failed",
                             len(command),
                         )
                         raise
-                    LOG.info(
+                    runner.command_acknowledged()
+                    LOG.debug(
                         "command acknowledged action=%d mode=%s motor_count=%d controlled_joints=%d",
                         action_index,
                         control["mode"],
@@ -142,12 +145,20 @@ def run(config_path: str, control_mode: str | None = None):
                 next_tick += period
                 if now - next_tick > period:
                     next_tick = now + period
+            runner.log_queue_summary()
             time.sleep(max(0.0, min(0.005, next_tick - time.monotonic())))
+    except KeyboardInterrupt:
+        stop_reason = "interrupt"
+        raise
+    except Exception as exc:
+        stop_reason = f"{type(exc).__name__}: {exc}"
+        raise
     finally:
-        LOG.info("stopping client")
         safety.stop()
         if runner is not None:
-            runner.close()
+            runner.close(stop_reason)
+        else:
+            LOG.info("STOP reason=%r", stop_reason)
         if remote is not None:
             try:
                 remote.close()
@@ -164,6 +175,7 @@ def main():
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         force=True,
     )
+    LOG.setLevel(args.log_level)
     run(args.config, args.control_mode)
 
 

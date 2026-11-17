@@ -43,18 +43,19 @@ def solve_ik_with_logging(ik, target_ee, joint_values, max_joint_delta_rad, acti
             max_joint_delta_rad,
         )
         raise
-    joint_delta = {
-        name: round(float(value) - float(joint_values[name]), 4)
-        for name, value in joint_targets.items()
-    }
-    LOG.info(
-        "IK solved action=%d elapsed_ms=%.1f target_position_m=%s joints=%s delta_rad=%s",
-        action_index,
-        (time.monotonic() - started_at) * 1000.0,
-        np.round(target_ee[:3, 3], 4).tolist(),
-        {name: round(float(value), 4) for name, value in joint_targets.items()},
-        joint_delta,
-    )
+    if LOG.isEnabledFor(logging.DEBUG):
+        joint_delta = {
+            name: round(float(value) - float(joint_values[name]), 4)
+            for name, value in joint_targets.items()
+        }
+        LOG.debug(
+            "IK solved action=%d elapsed_ms=%.1f target_position_m=%s joints=%s delta_rad=%s",
+            action_index,
+            (time.monotonic() - started_at) * 1000.0,
+            np.round(target_ee[:3, 3], 4).tolist(),
+            {name: round(float(value), 4) for name, value in joint_targets.items()},
+            joint_delta,
+        )
     return joint_targets
 
 

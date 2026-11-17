@@ -7,6 +7,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
     parser.add_argument("--control-mode", choices=("record_only", "execute"))
+    parser.add_argument("--log-level", choices=("INFO", "DEBUG"), default="INFO")
     return parser.parse_args(argv)
 
 

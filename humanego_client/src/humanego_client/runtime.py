@@ -1,22 +1,26 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import logging
+from threading import Lock
 import time
 import uuid
 
 import numpy as np
 import torch
 from lerobot.inference import ChunkRuntime, ExecutionMode, ObservationSnapshot
+from lerobot.remote_inference.protocol import ProtocolError
 
 
 LOG = logging.getLogger("humanego_client.runtime")
 
 
 class RemoteChunkRunner:
-    def __init__(self, client, config: dict, task: str):
+    def __init__(self, client, config: dict, task: str, control_mode: str):
         self.client = client
         self.task = task
+        self.ack_label = "record_ack" if control_mode == "record_only" else "publish_ack"
         self.runtime = ChunkRuntime(
             mode=ExecutionMode.CHUNK,
             action_interval=float(config["action_interval_s"]),
@@ -31,77 +35,163 @@ class RemoteChunkRunner:
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="humanego-infer")
         self.future = None
         self.request = None
-        self.started_at = time.monotonic()
-        self.last_queue_log_at = self.started_at
+        self.send_lock = Lock()
+        self.sent_at = None
+        self.sent_event = None
+        self.closed = False
+        self.observations_sent = 0
+        self.last_queue_log_at = time.monotonic()
+        self.last_status_counts = (0, 0, 0)
         self.action_interval = float(config["action_interval_s"])
         self.max_observation_age = float(config["max_observation_age_s"])
+        self.chunks_received = 0
+        self.actions_received = 0
+        self.actions_added = 0
         self.actions_popped = 0
-        self.has_received_actions = False
+        self.actions_expired = 0
+        self.commands_acknowledged = 0
+        self.empty_since = None
+
+    def _observation_sent(self, request, reason):
+        now = time.monotonic()
+        with self.send_lock:
+            if self.closed:
+                return
+            self.sent_at = now
+            self.observations_sent += 1
+            self.sent_event = (
+                request.request_id[:8],
+                reason,
+                self.runtime.queue.qsize(),
+                (now - request.observation.capture_time) * 1000,
+            )
+
+    def _log_observation_sent(self):
+        # Keep terminal I/O off the inference worker's reply deadline.
+        with self.send_lock:
+            event, self.sent_event = self.sent_event, None
+        if event is not None:
+            LOG.info("OBS_SENT req=%s reason=%s queue=%d obs_age=%.0fms", *event)
+
+    def _accept_chunk(self, request, result):
+        now = time.monotonic()
+        queue_before = self.runtime.queue.qsize()
+        received = len(result.canonical_actions)
+        pending_matches = self.runtime.pending is request and self.runtime.generation == request.generation
+        accepted = self.runtime.accept(request, result, task_version=0)
+        queue_after = self.runtime.queue.qsize()
+        added = queue_after - queue_before if accepted else 0
+        self.chunks_received += 1
+        self.actions_received += received
+        self.actions_added += added
+        reason = "accepted"
+        if not accepted:
+            if self.runtime.failure:
+                reason = self.runtime.failure
+            elif not pending_matches:
+                reason = "request_invalidated"
+            elif request.observation.task_version != 0:
+                reason = "task_version_changed"
+            else:
+                reason = "queue_merge_rejected"
+        LOG.log(
+            logging.INFO if accepted else logging.ERROR,
+            "CHUNK_RX req=%s elapsed=%.0fms obs_age=%.0fms received=%d added=%d rejected=%d queue=%d->%d result=%s",
+            request.request_id[:8],
+            (now - (self.sent_at if self.sent_at is not None else request.submitted_at)) * 1000,
+            (now - request.observation.capture_time) * 1000,
+            received,
+            added,
+            received - added,
+            queue_before,
+            queue_after,
+            reason,
+        )
+        if not accepted:
+            raise RuntimeError(f"action chunk rejected: {reason}")
 
     def request_if_needed(self, features: dict, captured_at: float):
-        if self.future is not None and self.future.done():
+        finished = self.future is not None and self.future.done()
+        self._log_observation_sent()
+        if finished:
             request = self.request
             try:
                 result = self.future.result()
-            except Exception:
+            except Exception as exc:
+                error = exc.code if isinstance(exc, ProtocolError) else type(exc).__name__
                 LOG.exception(
-                    "remote inference failed observation_id=%s request_id=%s elapsed_s=%.3f",
+                    "INFERENCE_FAILED observation_id=%s request_id=%s obs_sent=%s elapsed_s=%.3f error=%s",
                     request.observation.observation_id,
                     request.request_id,
+                    self.sent_at is not None,
                     time.monotonic() - request.submitted_at,
+                    error,
                 )
                 raise
-            elapsed = time.monotonic() - request.submitted_at
-            action_count = len(result.canonical_actions)
-            accepted = self.runtime.accept(request, result, task_version=0)
-            LOG.info(
-                "inference result observation_id=%s request_id=%s elapsed_s=%.3f actions=%d accepted=%s queue_actions=%d",
-                request.observation.observation_id,
-                request.request_id,
-                elapsed,
-                action_count,
-                accepted,
-                self.runtime.queue.qsize(),
-            )
-            if not accepted:
-                raise RuntimeError("discarded stale inference result")
             self.future = self.request = None
+            self._accept_chunk(request, result)
         if self.future is None and self.runtime.should_request():
             snapshot = ObservationSnapshot(features, captured_at, self.task, observation_id=uuid.uuid4().hex)
             self.request = self.runtime.begin(snapshot)
             if self.request is not None:
-                state = features.get("observation.state")
-                state_size = int(np.asarray(state).size) if state is not None else 0
-                LOG.info(
-                    "submitting observation observation_id=%s state_values=%d capture_age_s=%.3f queue_actions=%d",
+                reason = "refill" if self.actions_added else "startup"
+                self.sent_at = None
+                LOG.debug(
+                    "OBS_SUBMIT observation_id=%s request_id=%s",
                     snapshot.observation_id,
-                    state_size,
-                    time.monotonic() - captured_at,
-                    self.runtime.queue.qsize(),
+                    self.request.request_id,
                 )
-                self.future = self.executor.submit(self.client.infer, self.request)
+                self.future = self.executor.submit(
+                    self.client.infer,
+                    self.request,
+                    on_observation_sent=partial(self._observation_sent, self.request, reason),
+                )
         if self.runtime.failure is not None:
+            LOG.error(
+                "RUNTIME_FAILED reason=%r pending=%s",
+                self.runtime.failure,
+                self._pending_label(time.monotonic()),
+            )
             raise RuntimeError(f"remote chunk runtime failed: {self.runtime.failure}")
 
     def pop_action(self):
         self._discard_expired_actions()
         item = self.runtime.pop()
         if item is None:
+            if (
+                self.actions_popped
+                and self.empty_since is None
+                and self.runtime.queue.qsize() == 0
+                and self.runtime.failure in (None, "Active motion buffer exhausted")
+            ):
+                self.empty_since = time.monotonic()
+                LOG.warning("QUEUE_EMPTY queue=0 pending=%s", self._pending_label(self.empty_since))
             return None
-        action = item[0]
+        action, provenance = item
+        self.actions_popped += 1
         if isinstance(action, torch.Tensor):
             action = action.detach().cpu().numpy()
         action = np.asarray(action, dtype=np.float32)
         if action.shape != (10,):
             raise ValueError(f"runtime produced action with unexpected shape {action.shape}")
-        self.actions_popped += 1
+        if self.empty_since is not None:
+            LOG.info(
+                "QUEUE_RESUMED req=%s waited=%.3fs queue=%d",
+                provenance.request_id[:8],
+                time.monotonic() - self.empty_since,
+                self.runtime.queue.qsize(),
+            )
+            self.empty_since = None
         LOG.debug(
-            "action dequeued index=%d queue_actions=%d",
+            "action dequeued index=%d request_id=%s queue_actions=%d",
             self.actions_popped,
+            provenance.request_id,
             self.runtime.queue.qsize(),
         )
-        self.has_received_actions = True
         return action
+
+    def command_acknowledged(self):
+        self.commands_acknowledged += 1
 
     def _discard_expired_actions(self) -> int:
         """Remove expired queued endpoints before ChunkRuntime can latch a fault."""
@@ -136,28 +226,77 @@ class RemoteChunkRunner:
                         queue._provenance_queue = queue._provenance_queue[offset:]
                         queue.last_index = 0
                         queue._cursor += dropped
-        if dropped or expired_current_age is not None:
-            LOG.warning(
-                "expired actions discarded queued=%d current_source_age_s=%s remaining=%d",
+        if dropped:
+            LOG.log(
+                logging.WARNING if self.actions_expired == 0 else logging.DEBUG,
+                "QUEUE_EXPIRED discarded=%d remaining=%d",
                 dropped,
-                f"{expired_current_age:.3f}" if expired_current_age is not None else "none",
                 queue.qsize(),
             )
+            self.actions_expired += dropped
+        if expired_current_age is not None:
+            LOG.debug("expired current provenance cleared source_age_s=%.3f", expired_current_age)
         return dropped
+
+    def _pending_label(self, now):
+        if self.request is None:
+            return "-"
+        with self.send_lock:
+            sent_at = self.sent_at
+        if sent_at is None:
+            return f"{self.request.request_id[:8]}/sending/{now - self.request.submitted_at:.3f}s"
+        return f"{self.request.request_id[:8]}/waiting/{max(0, now - sent_at):.3f}s"
 
     def log_queue_summary(self):
         now = time.monotonic()
-        if now - self.last_queue_log_at < 1.0:
+        window = now - self.last_queue_log_at
+        if window < 1.0:
             return
         self.last_queue_log_at = now
-        queued = self.runtime.queue.qsize()
+        queue = self.runtime.queue
+        with queue.lock:
+            queued = 0 if queue.queue is None else len(queue.queue) - queue.last_index
+            provenance = queue._provenance_queue[queue.last_index] if queued and queue._provenance_queue else None
+        head_ttl = "-" if provenance is None else f"{self.max_observation_age - (now - provenance.capture_time):.2f}s"
+        state = "empty" if self.empty_since is not None else "playing" if self.actions_popped else "startup"
+        last_popped, last_acknowledged, last_expired = self.last_status_counts
+        self.last_status_counts = (self.actions_popped, self.commands_acknowledged, self.actions_expired)
         LOG.info(
-            "action queue queued=%d playback_s=%.3f actions_popped=%d",
+            "STATUS state=%s window=%.1fs queue=%d buffer=%.2fs head_ttl=%s pending=%s popped=%d %s=%d expired=%d",
+            state,
+            window,
             queued,
             queued * self.action_interval,
-            self.actions_popped,
+            head_ttl,
+            self._pending_label(now),
+            self.actions_popped - last_popped,
+            self.ack_label,
+            self.commands_acknowledged - last_acknowledged,
+            self.actions_expired - last_expired,
         )
 
-    def close(self):
+    def close(self, reason):
+        with self.send_lock:
+            self.closed = True
+        self._log_observation_sent()
+        remaining = self.runtime.queue.qsize()
+        # Runtime faults can clear the accepted queue internally before teardown.
+        cleared_runtime = self.actions_added - self.actions_popped - self.actions_expired - remaining
         self.runtime.invalidate(held=True)
         self.executor.shutdown(wait=False, cancel_futures=True)
+        LOG.info(
+            "STOP reason=%r obs_sent=%d chunks=%d received=%d added=%d rejected=%d expired=%d "
+            "cleared_runtime=%d cleared_on_stop=%d popped=%d %s=%d",
+            reason,
+            self.observations_sent,
+            self.chunks_received,
+            self.actions_received,
+            self.actions_added,
+            self.actions_received - self.actions_added,
+            self.actions_expired,
+            cleared_runtime,
+            remaining,
+            self.actions_popped,
+            self.ack_label,
+            self.commands_acknowledged,
+        )

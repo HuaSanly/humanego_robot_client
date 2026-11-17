@@ -1,10 +1,42 @@
 from __future__ import annotations
 
+from contextvars import ContextVar
 from pathlib import Path
 
 import yaml
 from lerobot.inference import RemoteInferenceConfig
 from lerobot.remote_inference.client import RemoteClient
+
+
+class ObservationTransport:
+    """Observe successful sends without changing LeRobot's exchange or decoding payloads."""
+
+    def __init__(self, transport):
+        self._transport = transport
+        self.on_observation_sent = ContextVar("on_observation_sent", default=None)
+
+    def __getattr__(self, name):
+        return getattr(self._transport, name)
+
+    def publish(self, key, payload):
+        result = self._transport.publish(key, payload)
+        callback = self.on_observation_sent.get()
+        if callback is not None and key.endswith("/obs"):
+            callback()
+        return result
+
+
+class LoggedRemoteClient(RemoteClient):
+    def __init__(self, transport, config, descriptor):
+        super().__init__(ObservationTransport(transport), config, descriptor)
+
+    def infer(self, request, *, on_observation_sent=None, **kwargs):
+        callback = self.transport.on_observation_sent
+        token = callback.set(on_observation_sent)
+        try:
+            return super().infer(request, **kwargs)
+        finally:
+            callback.reset(token)
 
 
 def connect_remote(config: dict, task: str):
@@ -35,7 +67,7 @@ def connect_remote(config: dict, task: str):
         encoding=config.get("encoding", "raw"),
         jpeg_quality=int(config.get("jpeg_quality", 90)),
     )
-    client = RemoteClient.connect(remote_cfg)
+    client = LoggedRemoteClient.connect(remote_cfg)
     caps = client.capabilities
     client.admit(features=caps.features, action_feature=caps.action_feature,
                  semantics=remote_cfg.semantics, action_interval=float(config["action_interval_s"]), mode="chunk")
