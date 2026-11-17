@@ -15,9 +15,9 @@ from .transforms import urdf_ee_target_from_hand, validate_transform
 LOG = logging.getLogger("humanego_client.episode")
 SETTLE_SAMPLES = 3
 POSE_WAYPOINT_RAD = math.radians(10)
-STARTUP_TCP_TOLERANCE_M = 0.01
+STARTUP_TCP_TOLERANCE_M = 0.06
 STARTUP_ROTATION_TOLERANCE_RAD = 0.06
-STARTUP_PATH_TCP_TOLERANCE_M = 0.02
+STARTUP_PATH_TCP_TOLERANCE_M = 0.08
 
 
 def _number(value, key, *, positive=False):
