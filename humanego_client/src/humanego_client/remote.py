@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
+import math
 from pathlib import Path
 
 import yaml
 from lerobot.inference import RemoteInferenceConfig
 from lerobot.remote_inference.client import RemoteClient
+from lerobot.remote_inference.protocol import ErrorCode, MessageType, ProtocolError
+
+
+_action_metadata = ContextVar("humanego_action_metadata", default=None)
 
 
 class ObservationTransport:
@@ -30,13 +35,29 @@ class LoggedRemoteClient(RemoteClient):
     def __init__(self, transport, config, descriptor):
         super().__init__(ObservationTransport(transport), config, descriptor)
 
-    def infer(self, request, *, on_observation_sent=None, **kwargs):
+    def infer(self, request, *, on_observation_sent=None, require_done=False, **kwargs):
         callback = self.transport.on_observation_sent
         token = callback.set(on_observation_sent)
+        metadata = {} if require_done else None
+        metadata_token = _action_metadata.set(metadata)
         try:
-            return super().infer(request, **kwargs)
+            chunk = super().infer(request, **kwargs)
+            if metadata is None:
+                return chunk
+            done = metadata.get("done_prob")
+            if type(done) not in (int, float) or not 0 <= done <= 1 or not math.isfinite(done):
+                raise ProtocolError(ErrorCode.MALFORMED, "ACTION reply requires done_prob in [0, 1]")
+            return chunk, float(done)
         finally:
+            _action_metadata.reset(metadata_token)
             callback.reset(token)
+
+    def _exchange(self, *args, **kwargs):
+        response = super()._exchange(*args, **kwargs)
+        metadata = _action_metadata.get()
+        if metadata is not None and response.message_type is MessageType.ACTION:
+            metadata["done_prob"] = response.body.get("done_prob")
+        return response
 
 
 def connect_remote(config: dict, task: str):

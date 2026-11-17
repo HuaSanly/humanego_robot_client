@@ -21,6 +21,16 @@ The environment pins Python 3.12.15, PyTorch 2.7.1, torchvision 0.22.1, and the 
 
 Start the ROS adapter first with `roslaunch humanego_ros_adapter adapter.launch`, then run `launch/humanego_client.sh` from a second terminal. Do not launch `camera_stereo.launch`: the client process owns `/dev/video0` and reads the packed USB stream directly. Missing calibration values deliberately prevent startup.
 
+## Episode completion and reset
+
+After updating and restarting the inference server and ROS adapter, complete console bring-up and confirm both arms have moved to their raised starting posture. Before running inference, run `./launch/humanego_client.sh --capture-home-pose` from this directory. The command reads both arms until stable and prints the measured right-arm angles. Copy the result into the `episode` section of `config/client.yaml`, then set `episode.enabled: true`.
+
+The client drains valid actions from the final chunk when its `done_prob` reaches `done_threshold` (default 0.99). At `timeout_s` (default 120), it stops sending policy actions and clears the queue.
+
+In `execute` mode, reset returns the seven right-arm joints to the saved raised posture and opens the gripper after the arm settles. The configured speed limits the position target increments. Validate the return path for the robot and workcell before using it on hardware. In `record_only`, the client skips physical reset.
+
+Keep `repeat_delay_s: null` to exit after reset, or set a delay in seconds to repeat. The server clears episode state before the next observation. The operator can use the delay to prepare the scene for the next round.
+
 ## ROS bridge protocol
 
 The ROS-side process runs in the existing ROS Noetic environment. It subscribes only to the Damiao arm and Feetech head/arm feedback topics, then publishes the complete motor vector to `/command_joint_states`; it does not perform FK or IK and does not publish end-effector targets. The HumanEgo Conda environment does not import rospy. The adapter listens on the configured ZeroMQ REP endpoint and accepts JSON requests:

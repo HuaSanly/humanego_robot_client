@@ -3,7 +3,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 import logging
-from threading import Lock
+from threading import Event, Lock
 import time
 import uuid
 
@@ -17,7 +17,7 @@ LOG = logging.getLogger("humanego_client.runtime")
 
 
 class RemoteChunkRunner:
-    def __init__(self, client, config: dict, task: str, control_mode: str):
+    def __init__(self, client, config: dict, task: str, control_mode: str, *, episode=None):
         self.client = client
         self.task = task
         self.ack_label = "record_ack" if control_mode == "record_only" else "publish_ack"
@@ -31,7 +31,13 @@ class RemoteChunkRunner:
             action_starvation_grace_s=float(config["action_starvation_grace_s"]),
             chunk_merge="append",
         )
+        self.runtime.generation = client.generation
         self.runtime.activate()
+        self.deadline = None if episode is None else time.monotonic() + episode.timeout_s
+        self.done_threshold = None if episode is None else episode.done_threshold
+        self.done_probability = None
+        self.draining = False
+        self.cancelled = Event()
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="humanego-infer")
         self.future = None
         self.request = None
@@ -49,6 +55,7 @@ class RemoteChunkRunner:
         self.actions_added = 0
         self.actions_popped = 0
         self.actions_expired = 0
+        self.actions_abandoned = 0
         self.commands_acknowledged = 0
         self.empty_since = None
 
@@ -113,11 +120,15 @@ class RemoteChunkRunner:
     def request_if_needed(self, features: dict, captured_at: float):
         finished = self.future is not None and self.future.done()
         self._log_observation_sent()
+        if self.closed or self.draining or self.timed_out():
+            return
         if finished:
             request = self.request
             try:
                 result = self.future.result()
             except Exception as exc:
+                if self.timed_out():
+                    return
                 error = exc.code if isinstance(exc, ProtocolError) else type(exc).__name__
                 LOG.exception(
                     "INFERENCE_FAILED observation_id=%s request_id=%s obs_sent=%s elapsed_s=%.3f error=%s",
@@ -129,8 +140,19 @@ class RemoteChunkRunner:
                 )
                 raise
             self.future = self.request = None
+            if self.done_threshold is not None:
+                result, done_probability = result
             self._accept_chunk(request, result)
-        if self.future is None and self.runtime.should_request():
+            if self.done_threshold is not None:
+                self.done_probability = done_probability
+                self.draining = done_probability >= self.done_threshold
+            if self.draining:
+                LOG.info(
+                    "EPISODE_DRAIN req=%s done_prob=%.4f queue=%d",
+                    request.request_id[:8], self.done_probability, self.runtime.queue.qsize(),
+                )
+                return
+        if self.future is None and not self.timed_out() and self.runtime.should_request():
             snapshot = ObservationSnapshot(features, captured_at, self.task, observation_id=uuid.uuid4().hex)
             self.request = self.runtime.begin(snapshot)
             if self.request is not None:
@@ -145,7 +167,26 @@ class RemoteChunkRunner:
                     self.client.infer,
                     self.request,
                     on_observation_sent=partial(self._observation_sent, self.request, reason),
+                    require_done=self.done_threshold is not None,
+                    cancelled=self._inference_cancelled,
                 )
+
+        self._raise_runtime_failure()
+
+    def timed_out(self):
+        return self.deadline is not None and time.monotonic() >= self.deadline
+
+    def _inference_cancelled(self):
+        return self.cancelled.is_set() or self.timed_out()
+
+    def finished_draining(self):
+        if not self.draining:
+            return False
+        self._raise_runtime_failure()
+        self._discard_expired_actions()
+        return self.runtime.queue.qsize() == 0
+
+    def _raise_runtime_failure(self):
         if self.runtime.failure is not None:
             LOG.error(
                 "RUNTIME_FAILED reason=%r pending=%s",
@@ -156,7 +197,10 @@ class RemoteChunkRunner:
 
     def pop_action(self):
         self._discard_expired_actions()
+        if self.draining and self.runtime.queue.qsize() == 0:
+            return None
         item = self.runtime.pop()
+        self._raise_runtime_failure()
         if item is None:
             if (
                 self.actions_popped
@@ -277,7 +321,10 @@ class RemoteChunkRunner:
 
     def close(self, reason):
         with self.send_lock:
+            if self.closed:
+                return
             self.closed = True
+        self.cancelled.set()
         self._log_observation_sent()
         remaining = self.runtime.queue.qsize()
         # Runtime faults can clear the accepted queue internally before teardown.
@@ -300,3 +347,7 @@ class RemoteChunkRunner:
             self.ack_label,
             self.commands_acknowledged,
         )
+        return remaining
+
+    def wait_for_worker(self):
+        self.executor.shutdown(wait=True, cancel_futures=True)

@@ -27,6 +27,7 @@ MOTOR_COMMAND_INDEX = {
     "ArmR05_Joint": 10, "ArmR06_Joint": 16, "ArmR07_Joint": 17,
     "ArmR08_Joint": 18,
 }
+RIGHT_GRIPPER_COMMAND_INDEX = 20
 IK_POSITION_RESIDUAL_TOLERANCE_M = 0.12
 IK_ROTATION_RESIDUAL_TOLERANCE_RAD = 0.20
 
@@ -66,18 +67,23 @@ def joint_feedback_map(feedback: dict) -> dict[str, float]:
     return positions
 
 
-def motor_command_from_feedback(feedback: dict, joint_targets: dict[str, float], gripper_closed: float,
-                                gripper_open_angle: float) -> np.ndarray:
+def motor_positions_from_feedback(feedback: dict, joint_targets: dict[str, float]) -> np.ndarray:
     command = np.concatenate((WAIST_ZERO_POSITION, feedback["damiao"], feedback["feetech"])).astype(np.float64)
     if command.shape != (21,) or not np.isfinite(command).all():
         raise ValueError("feedback must form a finite 21-motor vector")
-    if gripper_closed not in (0.0, 1.0) or gripper_open_angle <= 0:
-        raise ValueError("invalid gripper target calibration")
     for name, value in joint_targets.items():
         if name not in MOTOR_COMMAND_INDEX or not np.isfinite(value):
             raise ValueError(f"unsupported or invalid joint target {name}")
         command[MOTOR_COMMAND_INDEX[name]] = float(value)
-    command[20] = (1.0 - gripper_closed) * gripper_open_angle
+    return command
+
+
+def motor_command_from_feedback(feedback: dict, joint_targets: dict[str, float], gripper_closed: float,
+                                gripper_open_angle: float) -> np.ndarray:
+    if gripper_closed not in (0.0, 1.0) or gripper_open_angle <= 0:
+        raise ValueError("invalid gripper target calibration")
+    command = motor_positions_from_feedback(feedback, joint_targets)
+    command[RIGHT_GRIPPER_COMMAND_INDEX] = (1.0 - gripper_closed) * gripper_open_angle
     return command
 
 

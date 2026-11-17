@@ -8,6 +8,10 @@ def parse_args(argv=None):
     parser.add_argument("--config", required=True)
     parser.add_argument("--control-mode", choices=("record_only", "execute"))
     parser.add_argument("--log-level", choices=("INFO", "DEBUG"), default="INFO")
+    parser.add_argument(
+        "--capture-home-pose", action="store_true",
+        help="Print the settled right-arm feedback for episode.home_joint_positions_rad",
+    )
     return parser.parse_args(argv)
 
 

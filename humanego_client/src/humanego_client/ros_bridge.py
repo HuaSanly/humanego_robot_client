@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import time
 import uuid
 
@@ -34,7 +35,7 @@ class RosBridgeClient:
             raise RuntimeError(f"ROS bridge rejected {operation}: {reply.get('error', 'unknown error')}")
         return reply
 
-    def get_state(self, max_age_s: float) -> dict:
+    def get_state(self, max_age_s: float, *, require_motor_timestamps: bool = False) -> dict:
         reply = self._request("get_state")
         state = reply.get("feedback", {})
         now = time.monotonic()
@@ -46,7 +47,20 @@ class RosBridgeClient:
         for name, positions in feedback.items():
             if positions.shape != (expected[name],) or not np.isfinite(positions).all():
                 raise ValueError(f"ROS adapter returned invalid {name} feedback")
-        return {"feedback": feedback, "captured_at": stamp}
+        result = {"feedback": feedback, "captured_at": stamp}
+        if require_motor_timestamps:
+            motor_stamps = state.get("motor_feedback_at_monotonic")
+            if not isinstance(motor_stamps, dict) or set(motor_stamps) != set(expected):
+                raise RuntimeError("ROS bridge must provide per-source feedback timestamps for reset")
+            for name, captured_at in motor_stamps.items():
+                if (
+                    type(captured_at) not in (int, float)
+                    or not math.isfinite(captured_at)
+                    or not -0.01 <= now - captured_at <= max_age_s
+                ):
+                    raise TimeoutError(f"ROS {name} feedback is stale or from an incompatible monotonic clock")
+            result["motor_feedback_at"] = motor_stamps
+        return result
 
     def send_command(self, motor_positions: np.ndarray, mode: str) -> None:
         if mode not in {"record_only", "execute"}:

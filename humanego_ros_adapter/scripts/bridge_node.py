@@ -59,6 +59,7 @@ class TopicBridge:
         if max(stamps) - min(stamps) > self.max_skew:
             raise TimeoutError("motor feedback topic timestamps exceed configured skew")
         return {"captured_at_monotonic": max(stamps),
+                "motor_feedback_at_monotonic": {key: source["received_at"] for key, source in snapshot.items()},
                 "damiao": snapshot["damiao"]["positions"],
                 "feetech": snapshot["feetech"]["positions"]}
 
