@@ -21,7 +21,7 @@ from .ik import (
     solve_ik_with_logging,
 )
 from .remote import connect_remote
-from .ros_bridge import RosBridgeClient
+from .ros_bridge import FeedbackUnavailable, RosBridgeClient
 from .runtime import RemoteChunkRunner
 from .transforms import ee_state_in_camera, rectified_optical_from_base, urdf_ee_target_from_hand, validate_transform
 
@@ -32,15 +32,22 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                   T_urdf_ee_from_hand, T_optical_from_urdf_camera, camera_frame):
     control = config["control"]
     robot_cfg = config["robot"]
+    max_observation_age = float(config["server"]["max_observation_age_s"])
     period = 1.0 / float(control["action_hz"])
     next_tick = time.monotonic()
     while not runner.timed_out():
         if runner.finished_draining():
             return "model_done"
         frame = camera.read()
-        feedback_state = bridge.get_state(float(config["ipc"]["max_state_age_s"]))
-        if abs(frame["captured_at"] - feedback_state["captured_at"]) > float(config["server"]["max_observation_age_s"]):
-            raise TimeoutError("camera frame and robot state are not synchronized")
+        try:
+            feedback_state = bridge.get_state(float(config["ipc"]["max_state_age_s"]))
+        except FeedbackUnavailable as exc:
+            LOG.debug("OBS_DROPPED reason=%s", exc)
+            continue
+        captured_at = min(frame["captured_at"], feedback_state["captured_at"])
+        if time.monotonic() - captured_at > max_observation_age:
+            LOG.debug("OBS_DROPPED reason=stale_camera_or_robot_state")
+            continue
         joint_values = joint_feedback_map(feedback_state["feedback"])
         # Head feedback is used only to locate the moving camera for the
         # current observation. Head joints are never action targets.
@@ -67,7 +74,7 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
             "observation.images.head_right": frame["right"],
             "observation.state": state_vec,
         }
-        runner.request_if_needed(features, frame["captured_at"])
+        runner.request_if_needed(features, captured_at)
         if runner.timed_out():
             break
         now = time.monotonic()
@@ -184,19 +191,20 @@ def run(config_path: str, control_mode: str | None = None):
         )
         home = episode.home_joint_positions_rad if episode is not None else None
         startup_poses = None
-        if initialize_arms:
+        if episode is not None and control["mode"] == "execute":
             LOG.info("INITIAL_POSE_WAIT waiting_for=stable_head_and_arm_feedback")
             state = wait_for_stable_feedback(bridge, max_state_age, include_head=True)
             start = joint_feedback_map(state["feedback"])
-            home, startup_poses = plan_initial_pose(arms, start, episode)
-            LOG.info("INITIAL_POSE_START sending one bilateral joint target")
+            if initialize_arms:
+                home, startup_poses = plan_initial_pose(arms, start, episode)
+            LOG.info("INITIAL_POSE_START sending arm targets and right gripper open")
             move_arms(
                 bridge, arms, ActionSafety(control, np.eye(4)), episode, home,
-                max_state_age=max_state_age, expected_start=start, startup_poses=startup_poses,
+                max_state_age=max_state_age,
+                open_angle=float(robot_cfg["gripper_open_angle_rad"]), open_with_arms=True,
+                expected_start=start, startup_poses=startup_poses,
             )
             LOG.info("INITIAL_POSE_COMPLETE")
-        elif episode is not None and control["mode"] == "execute":
-            bridge.get_state(max_state_age, require_motor_timestamps=True)
         # Open the stream after the startup move so the first observation cannot
         # pick up queued images captured before the arms settled.
         camera = USBStereoCamera(camera_cfg, stereo)
@@ -210,6 +218,7 @@ def run(config_path: str, control_mode: str | None = None):
                 runner, safety, config, camera, bridge, ik, camera_fk,
                 T_urdf_ee_from_hand, T_optical_from_urdf_camera, hand_eye["urdf_camera_frame"],
             )
+            remote = runner.client
             remaining = runner.close(stop_reason)
             camera.close()
             LOG.info(
@@ -252,6 +261,7 @@ def run(config_path: str, control_mode: str | None = None):
         if runner is not None:
             runner.close(stop_reason)
             runner.wait_for_worker()
+            remote = runner.client
         else:
             LOG.info("STOP reason=%r", stop_reason)
         if remote is not None:

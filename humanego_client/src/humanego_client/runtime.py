@@ -10,26 +10,38 @@ import uuid
 import numpy as np
 import torch
 from lerobot.inference import ChunkRuntime, ExecutionMode, ObservationSnapshot
-from lerobot.remote_inference.protocol import ProtocolError
+from lerobot.remote_inference.client import RequestCancelled
+from lerobot.remote_inference.protocol import ErrorCode, ProtocolError
+
+from .remote import connect_remote
 
 
 LOG = logging.getLogger("humanego_client.runtime")
 
 
+class _ObservationChunkRuntime(ChunkRuntime):
+    def check_deadlines(self) -> None:
+        # The transport times out individual requests. The runner owns the
+        # episode deadline and keeps polling for observations between requests.
+        pass
+
+
 class RemoteChunkRunner:
     def __init__(self, client, config: dict, task: str, control_mode: str, *, episode=None):
         self.client = client
+        self.config = config
         self.task = task
         self.ack_label = "record_ack" if control_mode == "record_only" else "publish_ack"
-        self.runtime = ChunkRuntime(
+        self.runtime_now = time.monotonic()
+        self.runtime = _ObservationChunkRuntime(
             mode=ExecutionMode.CHUNK,
             action_interval=float(config["action_interval_s"]),
             refill_seconds=float(config["refill_seconds"]),
             max_observation_age_s=float(config["max_observation_age_s"]),
             action_timeout_s=float(config["action_timeout_s"]),
             startup_timeout_s=float(config["startup_timeout_s"]),
-            action_starvation_grace_s=float(config["action_starvation_grace_s"]),
             chunk_merge="append",
+            clock=lambda: self.runtime_now,
         )
         self.runtime.generation = client.generation
         self.runtime.activate()
@@ -41,6 +53,8 @@ class RemoteChunkRunner:
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="humanego-infer")
         self.future = None
         self.request = None
+        self.retry_at = 0.0
+        self.retrying_timeout = False
         self.send_lock = Lock()
         self.sent_at = None
         self.sent_event = None
@@ -80,12 +94,27 @@ class RemoteChunkRunner:
         if event is not None:
             LOG.info("OBS_SENT req=%s reason=%s queue=%d obs_age=%.0fms", *event)
 
+    def _discard_request(self, request):
+        with self.runtime.lock:
+            if self.runtime.pending is request:
+                self.runtime.pending = None
+
     def _accept_chunk(self, request, result):
-        now = time.monotonic()
+        # Use one timestamp for the age check here and inside ChunkRuntime.
+        now = self.runtime_now = time.monotonic()
+        age = now - request.observation.capture_time
+        expired = age > self.max_observation_age
         queue_before = self.runtime.queue.qsize()
         received = len(result.canonical_actions)
         pending_matches = self.runtime.pending is request and self.runtime.generation == request.generation
-        accepted = self.runtime.accept(request, result, task_version=0)
+        if expired:
+            self._discard_request(request)
+            self.retrying_timeout = True
+            accepted = False
+        else:
+            accepted = self.runtime.accept(request, result, task_version=0)
+            if accepted:
+                self.retrying_timeout = False
         queue_after = self.runtime.queue.qsize()
         added = queue_after - queue_before if accepted else 0
         self.chunks_received += 1
@@ -93,7 +122,9 @@ class RemoteChunkRunner:
         self.actions_added += added
         reason = "accepted"
         if not accepted:
-            if self.runtime.failure:
+            if expired:
+                reason = "observation_expired"
+            elif self.runtime.failure:
                 reason = self.runtime.failure
             elif not pending_matches:
                 reason = "request_invalidated"
@@ -102,11 +133,11 @@ class RemoteChunkRunner:
             else:
                 reason = "queue_merge_rejected"
         LOG.log(
-            logging.INFO if accepted else logging.ERROR,
+            logging.INFO if accepted else logging.WARNING if expired else logging.ERROR,
             "CHUNK_RX req=%s elapsed=%.0fms obs_age=%.0fms received=%d added=%d rejected=%d queue=%d->%d result=%s",
             request.request_id[:8],
             (now - (self.sent_at if self.sent_at is not None else request.submitted_at)) * 1000,
-            (now - request.observation.capture_time) * 1000,
+            age * 1000,
             received,
             added,
             received - added,
@@ -114,45 +145,83 @@ class RemoteChunkRunner:
             queue_after,
             reason,
         )
-        if not accepted:
+        if not accepted and not expired:
             raise RuntimeError(f"action chunk rejected: {reason}")
+        return accepted
+
+    def _consume_reply(self):
+        future, request = self.future, self.request
+        self.future = self.request = None
+        try:
+            result = future.result()
+        except Exception as exc:
+            if self.timed_out():
+                return
+            error = exc.code if isinstance(exc, ProtocolError) else type(exc).__name__
+            if isinstance(exc, (RequestCancelled, TimeoutError)):
+                self._discard_request(request)
+                self.retrying_timeout = True
+                reason = "observation_expired" if isinstance(exc, RequestCancelled) else "reply_timeout"
+                LOG.warning("OBS_DROPPED req=%s reason=%s", request.request_id[:8], reason)
+                return
+            if error == ErrorCode.BUSY:
+                # A locally expired request can still be executing on the server.
+                self._discard_request(request)
+                self.retry_at = time.monotonic() + 0.1
+                LOG.debug("OBS_DROPPED req=%s reason=remote_busy", request.request_id[:8])
+                return
+            if error == ErrorCode.TIMEOUT or (error == ErrorCode.STALE and self.retrying_timeout):
+                self._reopen_after_timeout(request)
+                return
+            LOG.exception(
+                "INFERENCE_FAILED observation_id=%s request_id=%s obs_sent=%s elapsed_s=%.3f error=%s",
+                request.observation.observation_id,
+                request.request_id,
+                self.sent_at is not None,
+                time.monotonic() - request.submitted_at,
+                error,
+            )
+            raise
+        if self.done_threshold is None:
+            self._accept_chunk(request, result)
+            return
+        result, done_probability = result
+        if not self._accept_chunk(request, result):
+            return
+        self.done_probability = done_probability
+        self.draining = done_probability >= self.done_threshold
+        if self.draining:
+            LOG.info(
+                "EPISODE_DRAIN req=%s done_prob=%.4f queue=%d",
+                request.request_id[:8], self.done_probability, self.runtime.queue.qsize(),
+            )
+
+    def _reopen_after_timeout(self, request):
+        # A server-side policy deadline faults the session, so a new observation
+        # needs a new session. Keep the current arm target during the handshake.
+        LOG.warning("OBS_DROPPED req=%s reason=remote_timeout reopening_session", request.request_id[:8])
+        self.runtime.invalidate()
+        self.client.close()
+        self.client, _ = connect_remote(self.config, self.task)
+        self.runtime.generation = self.client.generation
+        self.retrying_timeout = False
+        self.retry_at = time.monotonic() + self.action_interval
 
     def request_if_needed(self, features: dict, captured_at: float):
-        finished = self.future is not None and self.future.done()
         self._log_observation_sent()
         if self.closed or self.draining or self.timed_out():
             return
-        if finished:
-            request = self.request
-            try:
-                result = self.future.result()
-            except Exception as exc:
-                if self.timed_out():
-                    return
-                error = exc.code if isinstance(exc, ProtocolError) else type(exc).__name__
-                LOG.exception(
-                    "INFERENCE_FAILED observation_id=%s request_id=%s obs_sent=%s elapsed_s=%.3f error=%s",
-                    request.observation.observation_id,
-                    request.request_id,
-                    self.sent_at is not None,
-                    time.monotonic() - request.submitted_at,
-                    error,
-                )
-                raise
-            self.future = self.request = None
-            if self.done_threshold is not None:
-                result, done_probability = result
-            self._accept_chunk(request, result)
-            if self.done_threshold is not None:
-                self.done_probability = done_probability
-                self.draining = done_probability >= self.done_threshold
-            if self.draining:
-                LOG.info(
-                    "EPISODE_DRAIN req=%s done_prob=%.4f queue=%d",
-                    request.request_id[:8], self.done_probability, self.runtime.queue.qsize(),
-                )
-                return
-        if self.future is None and not self.timed_out() and self.runtime.should_request():
+        if self.future is not None and self.future.done():
+            self._consume_reply()
+        if self.draining:
+            return
+        self.runtime_now = time.monotonic()
+        if (
+            self.future is None
+            and self.runtime_now >= self.retry_at
+            and not self.timed_out()
+            and self.runtime.should_request()
+        ):
             snapshot = ObservationSnapshot(features, captured_at, self.task, observation_id=uuid.uuid4().hex)
             self.request = self.runtime.begin(snapshot)
             if self.request is not None:
@@ -168,7 +237,7 @@ class RemoteChunkRunner:
                     self.request,
                     on_observation_sent=partial(self._observation_sent, self.request, reason),
                     require_done=self.done_threshold is not None,
-                    cancelled=self._inference_cancelled,
+                    cancelled=partial(self._inference_cancelled, self.request),
                 )
 
         self._raise_runtime_failure()
@@ -176,8 +245,12 @@ class RemoteChunkRunner:
     def timed_out(self):
         return self.deadline is not None and time.monotonic() >= self.deadline
 
-    def _inference_cancelled(self):
-        return self.cancelled.is_set() or self.timed_out()
+    def _inference_cancelled(self, request):
+        return (
+            self.cancelled.is_set()
+            or self.timed_out()
+            or time.monotonic() - request.observation.capture_time > self.max_observation_age
+        )
 
     def finished_draining(self):
         if not self.draining:
@@ -197,17 +270,11 @@ class RemoteChunkRunner:
 
     def pop_action(self):
         self._discard_expired_actions()
-        if self.draining and self.runtime.queue.qsize() == 0:
-            return None
-        item = self.runtime.pop()
+        # Let the existing motor target stand while waiting for fresh actions.
+        item = self.runtime.pop() if self.runtime.queue.qsize() else None
         self._raise_runtime_failure()
         if item is None:
-            if (
-                self.actions_popped
-                and self.empty_since is None
-                and self.runtime.queue.qsize() == 0
-                and self.runtime.failure in (None, "Active motion buffer exhausted")
-            ):
+            if not self.draining and self.actions_popped and self.empty_since is None:
                 self.empty_since = time.monotonic()
                 LOG.warning("QUEUE_EMPTY queue=0 pending=%s", self._pending_label(self.empty_since))
             return None
@@ -239,7 +306,7 @@ class RemoteChunkRunner:
 
     def _discard_expired_actions(self) -> int:
         """Remove expired queued endpoints before ChunkRuntime can latch a fault."""
-        now = time.monotonic()
+        now = self.runtime_now = time.monotonic()
         runtime = self.runtime
         queue = runtime.queue
         dropped = 0

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
+import logging
 import math
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from lerobot.remote_inference.protocol import ErrorCode, MessageType, ProtocolEr
 
 
 _action_metadata = ContextVar("humanego_action_metadata", default=None)
+LOG = logging.getLogger("humanego_client.remote")
 
 
 class ObservationTransport:
@@ -89,7 +91,14 @@ def connect_remote(config: dict, task: str):
         jpeg_quality=int(config.get("jpeg_quality", 90)),
     )
     client = LoggedRemoteClient.connect(remote_cfg)
-    caps = client.capabilities
-    client.admit(features=caps.features, action_feature=caps.action_feature,
-                 semantics=remote_cfg.semantics, action_interval=float(config["action_interval_s"]), mode="chunk")
+    try:
+        caps = client.capabilities
+        client.admit(features=caps.features, action_feature=caps.action_feature,
+                     semantics=remote_cfg.semantics, action_interval=float(config["action_interval_s"]), mode="chunk")
+    except Exception:
+        try:
+            client.close()
+        except Exception:
+            LOG.exception("error closing remote client after admission failure")
+        raise
     return client, remote_cfg

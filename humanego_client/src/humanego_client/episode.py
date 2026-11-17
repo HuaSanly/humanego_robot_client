@@ -214,7 +214,7 @@ def plan_initial_pose(arms, start, episode):
 
 def move_arms(
     bridge, arms, safety, episode, joint_target, *, max_state_age,
-    open_angle=None, expected_start=None, startup_poses=None,
+    open_angle=None, open_with_arms=False, expected_start=None, startup_poses=None,
 ):
     """Publish one arm endpoint and then check its arrival from feedback."""
     names = [name for ik, _ in arms for name in ik.active_joint_names]
@@ -238,11 +238,13 @@ def move_arms(
         safety.validate_workspace_target(ik.forward(target_values) @ hand)
 
     command = motor_positions_from_feedback(feedback, joint_target)
+    gripper_sent = open_with_arms and open_angle is not None
+    if gripper_sent:
+        command[RIGHT_GRIPPER_COMMAND_INDEX] = open_angle
     sent_after = time.monotonic()
     bridge.send_command(command, "execute")
     deadline = time.monotonic() + episode.reset_timeout_s
 
-    gripper_sent = False
     last_error = "no fresh feedback after publishing target"
     while time.monotonic() < deadline:
         time.sleep(0.1)
