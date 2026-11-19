@@ -29,7 +29,7 @@ The client drops observations and action replies that exceed the observation age
 
 The client sends the same controlled-arm targets once on episode completion or timeout. It opens the right gripper after the arm target is reached. The full motor vector carries measured positions for the inactive arm. The configured reset timeout and joint tolerance also apply to the startup arrival check. `record_only` observes the current physical posture and sends no startup or reset motion.
 
-The default `episode.initial_pose.tcp_drop_m: 0.10` lowers the TCP by 10 cm in three equal steps after the orientation move. The three targets use the position and orientation measured after that first move as their common reference. The client sends one arm target per step and uses the arrival feedback to seed the next IK solve. For a fixed base-frame height, use `tcp_z_in_base_m` in place of `tcp_drop_m`.
+The default `episode.initial_pose.tcp_drop_m: 0.10` targets a 10 cm descent in three equal steps after the orientation move. The three targets use the position and orientation measured after that first move as their common reference. The client sends one arm target per step and uses the arrival feedback to seed the next IK solve. The relative descent allows up to 10 cm of vertical error and 3 cm of horizontal error. For a fixed base-frame height, use `tcp_z_in_base_m` in place of `tcp_drop_m`.
 
 For configurations using a saved right-arm home, omit `initial_pose` and set `home_joint_positions_rad` from `./launch/humanego_client.sh --capture-home-pose`. The saved right-arm target is used at both startup and reset.
 
