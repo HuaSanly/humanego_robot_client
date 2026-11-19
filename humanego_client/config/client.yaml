@@ -68,8 +68,8 @@ episode:
   timeout_s: 120.0
   repeat_delay_s: null  # Set to e.g. 5.0 to repeat after a pause.
   initial_pose:
-    # Base-frame TCP height, about 10 cm above the latest observed red cube.
-    tcp_z_in_base_m: 0.76
+    # Base-frame TCP height in metres.
+    tcp_z_in_base_m: 0.62
     # Fixed right-hand orientation in base coordinates: X forward, Y left, Z up.
     right_hand_rotation_in_base:
       - [1.0, 0.0, 0.0]
