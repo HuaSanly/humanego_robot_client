@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 import math
 import time
@@ -151,15 +151,17 @@ def _hand_pose(position, rotation):
     return pose
 
 
-def plan_initial_pose(arms, start, episode):
+def plan_initial_pose(arms, start, episode, *, position_reference_poses=None):
     """Solve one joint target per active arm for its fixed base-frame orientation."""
     right = episode.right_hand_rotation_in_base
     rotations = {"right": right, "left": np.diag([1, -1, 1]) @ right @ np.diag([-1, 1, 1])}
     goals = {}
     targets = []
-    for ik, hand in arms:
-        start_pose = ik.forward(start) @ hand
-        target = _hand_pose(start_pose[:3, 3], rotations[ik.side])
+    measured_poses = [ik.forward(start) @ hand for ik, hand in arms]
+    if position_reference_poses is None:
+        position_reference_poses = measured_poses
+    for (ik, hand), start_pose, reference_pose in zip(arms, measured_poses, position_reference_poses, strict=True):
+        target = _hand_pose(reference_pose[:3, 3], rotations[ik.side])
         if episode.tcp_z_in_base_m is not None:
             target[2, 3] = episode.tcp_z_in_base_m
         # The driver's endpoint move does not use the policy's per-frame joint limit.
@@ -193,11 +195,41 @@ def plan_initial_pose(arms, start, episode):
     return goals, targets
 
 
+def initialize_arms(bridge, arms, safety, episode, start, *, max_state_age, open_angle):
+    """Set the hand orientation before solving the configured height move."""
+    arm_sides = ",".join(ik.side for ik, _ in arms)
+    if episode.tcp_z_in_base_m is not None:
+        orientation_episode = replace(episode, tcp_z_in_base_m=None)
+        targets, orientation_poses = plan_initial_pose(arms, start, orientation_episode)
+        LOG.info("INITIAL_POSE_START stage=orientation arms=%s", arm_sides)
+        start = move_arms(
+            bridge, arms, safety, orientation_episode, targets,
+            max_state_age=max_state_age, open_angle=open_angle, open_with_arms=True,
+            expected_start=start, startup_poses=orientation_poses,
+        )
+        LOG.info("INITIAL_POSE_STAGE_COMPLETE stage=orientation")
+        home, startup_poses = plan_initial_pose(arms, start, episode, position_reference_poses=orientation_poses)
+        stage = "position"
+    elif episode.right_hand_rotation_in_base is not None:
+        home, startup_poses = plan_initial_pose(arms, start, episode)
+        stage = "orientation"
+    else:
+        home, startup_poses = episode.home_joint_positions_rad, None
+        stage = "saved_home"
+    LOG.info("INITIAL_POSE_START stage=%s arms=%s", stage, arm_sides)
+    move_arms(
+        bridge, arms, safety, episode, home,
+        max_state_age=max_state_age, open_angle=open_angle, open_with_arms=True,
+        expected_start=start, startup_poses=startup_poses,
+    )
+    return home, startup_poses
+
+
 def move_arms(
     bridge, arms, safety, episode, joint_target, *, max_state_age,
     open_angle=None, open_with_arms=False, expected_start=None, startup_poses=None,
 ):
-    """Publish one arm endpoint and then check its arrival from feedback."""
+    """Publish one arm endpoint and return the joint feedback at arrival."""
     names = [name for ik, _ in arms for name in ik.active_joint_names]
     joint_target = {name: joint_target[name] for name in names}
     home = np.array(list(joint_target.values()))
@@ -262,10 +294,10 @@ def move_arms(
                 last_error = f"TCP offset={drift:.3f} m, wrist rotation error={angle:.3f} rad"
                 continue
         if open_angle is None:
-            return
+            return values
         gripper_error = abs(float(feedback["feetech"][9]) - open_angle)
         if gripper_error <= tolerance:
-            return
+            return values
         last_error = f"right gripper error={gripper_error:.3f} rad"
         if not gripper_sent:
             command = motor_positions_from_feedback(feedback, joint_target)

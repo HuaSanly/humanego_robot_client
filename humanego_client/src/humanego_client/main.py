@@ -10,7 +10,7 @@ from .action_safety import ActionSafety
 from .camera import USBStereoCamera
 from .cli import apply_control_mode, parse_args
 from .config import load_calibrations, load_config, load_yaml
-from .episode import EpisodeConfig, capture_home_pose, move_arms, plan_initial_pose, wait_for_stable_feedback
+from .episode import EpisodeConfig, capture_home_pose, initialize_arms, move_arms, wait_for_stable_feedback
 from .ik import (
     RightArmIK,
     URDFFrameFK,
@@ -183,14 +183,10 @@ def run(config_path: str, control_mode: str | None = None):
             LOG.info("INITIAL_POSE_WAIT waiting_for=stable_head_and_active_arm_feedback")
             state = wait_for_stable_feedback(bridge, max_state_age, active_joint_names, include_head=True)
             start = joint_feedback_map(state["feedback"])
-            if episode.right_hand_rotation_in_base is not None:
-                home, startup_poses = plan_initial_pose(arms, start, episode)
-            LOG.info("INITIAL_POSE_START arms=%s", ",".join(arm.side for arm, _ in arms))
-            move_arms(
-                bridge, arms, ActionSafety(control, np.eye(4)), episode, home,
+            home, startup_poses = initialize_arms(
+                bridge, arms, ActionSafety(control, np.eye(4)), episode, start,
                 max_state_age=max_state_age,
-                open_angle=float(robot_cfg["gripper_open_angle_rad"]), open_with_arms=True,
-                expected_start=start, startup_poses=startup_poses,
+                open_angle=float(robot_cfg["gripper_open_angle_rad"]),
             )
             LOG.info("INITIAL_POSE_COMPLETE")
         # Open the stream after the startup move so the first observation cannot
