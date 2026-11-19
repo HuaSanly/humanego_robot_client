@@ -35,6 +35,16 @@ For configurations using a saved right-arm home, omit `initial_pose` and set `ho
 
 Keep `repeat_delay_s: null` to exit after reset, or set a delay in seconds to repeat. The server clears episode state before the next observation. The operator can use the delay to prepare the scene for the next round.
 
+### Jog and save the right-arm home
+
+Start the ROS adapter and exit the regular inference client. In an interactive terminal, run
+
+    ./launch/humanego_client.sh --jog-home-pose --control-mode execute
+
+Use `W/S` for X, `A/D` for Y, and `R/F` for Z. Use `J/L` for yaw, `I/K` for pitch, and `U/O` for roll. The first key in each pair increases the corresponding value. Position uses the robot base frame with X forward, Y left, and Z up. Angles use ZYX order in degrees. Press `1` for 5 mm and 2° steps or `2` for 10 mm and 5° steps. The next motion key is handled after feedback confirms arrival.
+
+Press Enter to save the settled pose to `home_pose.yaml` in the current directory. Each save replaces the previous export in that file. Copy its `initial_pose: null` and `home_joint_positions_rad` entries into the existing `episode` mapping in `config/client.yaml`, replacing the old entries. The XYZ and YPR comment is for reference. Press `Q` to exit before restarting the inference client.
+
 ## ROS bridge protocol
 
 The ROS-side process runs in the existing ROS Noetic environment. It subscribes only to the Damiao arm and Feetech head/arm feedback topics, then publishes the complete motor vector to `/command_joint_states`; it does not perform FK or IK and does not publish end-effector targets. The HumanEgo Conda environment does not import rospy. The adapter listens on the configured ZeroMQ REP endpoint and accepts JSON requests:

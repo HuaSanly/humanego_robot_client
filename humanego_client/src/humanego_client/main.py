@@ -266,6 +266,13 @@ def main():
         force=True,
     )
     LOG.setLevel(args.log_level)
+    if args.jog_home_pose:
+        from .jog_home import jog_home_pose
+
+        config, _ = load_config(args.config)
+        apply_control_mode(config, args.control_mode)
+        jog_home_pose(config)
+        return
     if args.capture_home_pose:
         config, _ = load_config(args.config)
         ipc = config["ipc"]
