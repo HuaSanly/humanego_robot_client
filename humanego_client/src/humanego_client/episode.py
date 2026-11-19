@@ -14,6 +14,7 @@ from .transforms import urdf_ee_target_from_hand, validate_transform
 
 LOG = logging.getLogger("humanego_client.episode")
 STARTUP_TCP_TOLERANCE_M = 0.30
+STARTUP_TCP_HEIGHT_TOLERANCE_M = 0.03
 STARTUP_ROTATION_TOLERANCE_RAD = math.radians(10)
 STARTUP_TCP_DRIFT_LIMIT_M = 0.32
 SETTLED_ROTATION_TOLERANCE_RAD = math.radians(15)
@@ -35,6 +36,7 @@ class EpisodeConfig:
     reset_timeout_s: float
     reset_tolerance_rad: float
     right_hand_rotation_in_base: np.ndarray | None = None
+    tcp_z_in_base_m: float | None = None
 
     @classmethod
     def load(cls, values, control_mode, active_joint_names):
@@ -56,6 +58,7 @@ class EpisodeConfig:
         home = values.get("home_joint_positions_rad", {})
         initial_pose = values.get("initial_pose")
         right_rotation = None
+        tcp_z = None
         if initial_pose is not None:
             if not isinstance(initial_pose, dict):
                 raise ValueError("episode.initial_pose must be a mapping")
@@ -70,6 +73,8 @@ class EpisodeConfig:
             transform = np.eye(4)
             transform[:3, :3] = matrix
             right_rotation = validate_transform(transform, "right_hand_rotation_in_base")[:3, :3]
+            if "tcp_z_in_base_m" in initial_pose:
+                tcp_z = _number(initial_pose["tcp_z_in_base_m"], "initial_pose.tcp_z_in_base_m")
         if home is None:
             home = {}
         if not isinstance(home, dict) or (
@@ -85,6 +90,7 @@ class EpisodeConfig:
             _number(values.get("reset_timeout_s", 45.0), "reset_timeout_s", positive=True),
             _number(values.get("reset_tolerance_rad", 0.02), "reset_tolerance_rad", positive=True),
             right_rotation,
+            tcp_z,
         )
 
 
@@ -154,6 +160,8 @@ def plan_initial_pose(arms, start, episode):
     for ik, hand in arms:
         start_pose = ik.forward(start) @ hand
         target = _hand_pose(start_pose[:3, 3], rotations[ik.side])
+        if episode.tcp_z_in_base_m is not None:
+            target[2, 3] = episode.tcp_z_in_base_m
         # The driver's endpoint move does not use the policy's per-frame joint limit.
         solved = ik.solve(
             urdf_ee_target_from_hand(target, hand),
@@ -163,6 +171,17 @@ def plan_initial_pose(arms, start, episode):
         )
         actual = ik.forward({**start, **solved}) @ hand
         distance, angle = _pose_errors(actual, target)
+        if episode.tcp_z_in_base_m is not None:
+            LOG.info(
+                "INITIAL_POSE_HEIGHT arm=%s measured_z_m=%.3f target_z_m=%.3f planned_z_m=%.3f",
+                ik.side, start_pose[2, 3], target[2, 3], actual[2, 3],
+            )
+            height_error = abs(actual[2, 3] - target[2, 3])
+            if height_error > STARTUP_TCP_HEIGHT_TOLERANCE_M:
+                raise RuntimeError(
+                    f"initial {ik.side} TCP height error={height_error:.3f} m "
+                    f"(limit={STARTUP_TCP_HEIGHT_TOLERANCE_M:.3f} m)"
+                )
         if distance > STARTUP_TCP_TOLERANCE_M or angle > STARTUP_ROTATION_TOLERANCE_RAD:
             raise RuntimeError(
                 f"initial pose cannot be reached for {ik.active_joint_names[0]}, "
@@ -227,10 +246,16 @@ def move_arms(
             last_error = f"max joint error={joint_error:.3f} rad (limit={tolerance:.3f} rad)"
             continue
         if startup_poses is not None:
+            measured_poses = [ik.forward(values) @ hand for ik, hand in arms]
             errors = [
-                _pose_errors(ik.forward(values) @ hand, target)
-                for (ik, hand), target in zip(arms, startup_poses, strict=True)
+                _pose_errors(measured, target)
+                for measured, target in zip(measured_poses, startup_poses, strict=True)
             ]
+            if episode.tcp_z_in_base_m is not None:
+                height_error = max(abs(measured[2, 3] - episode.tcp_z_in_base_m) for measured in measured_poses)
+                if height_error > STARTUP_TCP_HEIGHT_TOLERANCE_M:
+                    last_error = f"max TCP height error={height_error:.3f} m"
+                    continue
             drift = max(distance for distance, _ in errors)
             angle = max(rotation for _, rotation in errors)
             if drift > STARTUP_TCP_DRIFT_LIMIT_M or angle > SETTLED_ROTATION_TOLERANCE_RAD:

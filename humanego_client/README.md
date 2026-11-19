@@ -29,6 +29,8 @@ The client drops observations and action replies that exceed the observation age
 
 The client sends the same controlled-arm targets once on episode completion or timeout. It opens the right gripper after the arm target is reached. The full motor vector carries measured positions for the inactive arm. The configured reset timeout and joint tolerance also apply to the startup arrival check. `record_only` observes the current physical posture and sends no startup or reset motion.
 
+Set `episode.initial_pose.tcp_z_in_base_m` to fix the TCP height in robot base coordinates while using the measured X and Y. The client checks the planned and measured height within 3 cm. The configured 0.76 m target puts the TCP about 10 cm above the red cube in the recorded setup.
+
 For configurations using a saved right-arm home, omit `initial_pose` and set `home_joint_positions_rad` from `./launch/humanego_client.sh --capture-home-pose`. The saved right-arm target is used at both startup and reset.
 
 Keep `repeat_delay_s: null` to exit after reset, or set a delay in seconds to repeat. The server clears episode state before the next observation. The operator can use the delay to prepare the scene for the next round.
