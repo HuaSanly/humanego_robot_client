@@ -15,6 +15,8 @@ from .transforms import urdf_ee_target_from_hand, validate_transform
 LOG = logging.getLogger("humanego_client.episode")
 STARTUP_TCP_TOLERANCE_M = 0.30
 STARTUP_TCP_HEIGHT_TOLERANCE_M = 0.03
+STARTUP_DESCENT_STEPS = 3
+STARTUP_DESCENT_POSITION_TOLERANCE_M = 0.03
 STARTUP_ROTATION_TOLERANCE_RAD = math.radians(10)
 STARTUP_TCP_DRIFT_LIMIT_M = 0.32
 SETTLED_ROTATION_TOLERANCE_RAD = math.radians(15)
@@ -37,6 +39,14 @@ class EpisodeConfig:
     reset_tolerance_rad: float
     right_hand_rotation_in_base: np.ndarray | None = None
     tcp_z_in_base_m: float | None = None
+    tcp_drop_m: float | None = None
+
+    @property
+    def startup_height_tolerance_m(self):
+        if self.tcp_drop_m is not None:
+            # Adjacent descent stages must have non-overlapping arrival bands.
+            return min(STARTUP_TCP_HEIGHT_TOLERANCE_M, 0.45 * self.tcp_drop_m / STARTUP_DESCENT_STEPS)
+        return STARTUP_TCP_HEIGHT_TOLERANCE_M
 
     @classmethod
     def load(cls, values, control_mode, active_joint_names):
@@ -59,6 +69,7 @@ class EpisodeConfig:
         initial_pose = values.get("initial_pose")
         right_rotation = None
         tcp_z = None
+        tcp_drop = None
         if initial_pose is not None:
             if not isinstance(initial_pose, dict):
                 raise ValueError("episode.initial_pose must be a mapping")
@@ -75,6 +86,10 @@ class EpisodeConfig:
             right_rotation = validate_transform(transform, "right_hand_rotation_in_base")[:3, :3]
             if "tcp_z_in_base_m" in initial_pose:
                 tcp_z = _number(initial_pose["tcp_z_in_base_m"], "initial_pose.tcp_z_in_base_m")
+            if "tcp_drop_m" in initial_pose:
+                tcp_drop = _number(initial_pose["tcp_drop_m"], "initial_pose.tcp_drop_m", positive=True)
+            if tcp_z is not None and tcp_drop is not None:
+                raise ValueError("episode.initial_pose accepts either tcp_z_in_base_m or tcp_drop_m")
         if home is None:
             home = {}
         if not isinstance(home, dict) or (
@@ -91,6 +106,7 @@ class EpisodeConfig:
             _number(values.get("reset_tolerance_rad", 0.02), "reset_tolerance_rad", positive=True),
             right_rotation,
             tcp_z,
+            tcp_drop,
         )
 
 
@@ -151,17 +167,21 @@ def _hand_pose(position, rotation):
     return pose
 
 
-def plan_initial_pose(arms, start, episode, *, position_reference_poses=None):
-    """Solve one joint target per active arm for its fixed base-frame orientation."""
+def plan_initial_pose(arms, start, episode, *, reference_poses=None, drop_m=None):
+    """Solve one joint target per active arm for the requested TCP pose."""
     right = episode.right_hand_rotation_in_base
     rotations = {"right": right, "left": np.diag([1, -1, 1]) @ right @ np.diag([-1, 1, 1])}
     goals = {}
     targets = []
     measured_poses = [ik.forward(start) @ hand for ik, hand in arms]
-    if position_reference_poses is None:
-        position_reference_poses = measured_poses
-    for (ik, hand), start_pose, reference_pose in zip(arms, measured_poses, position_reference_poses, strict=True):
-        target = _hand_pose(reference_pose[:3, 3], rotations[ik.side])
+    if reference_poses is None:
+        reference_poses = measured_poses
+    for (ik, hand), start_pose, reference_pose in zip(arms, measured_poses, reference_poses, strict=True):
+        if drop_m is not None:
+            target = reference_pose.copy()
+            target[2, 3] -= drop_m
+        else:
+            target = _hand_pose(reference_pose[:3, 3], rotations[ik.side])
         if episode.tcp_z_in_base_m is not None:
             target[2, 3] = episode.tcp_z_in_base_m
         # The driver's endpoint move does not use the policy's per-frame joint limit.
@@ -173,21 +193,22 @@ def plan_initial_pose(arms, start, episode, *, position_reference_poses=None):
         )
         actual = ik.forward({**start, **solved}) @ hand
         distance, angle = _pose_errors(actual, target)
-        if episode.tcp_z_in_base_m is not None:
+        if episode.tcp_z_in_base_m is not None or drop_m is not None:
             LOG.info(
                 "INITIAL_POSE_HEIGHT arm=%s measured_z_m=%.3f target_z_m=%.3f planned_z_m=%.3f",
                 ik.side, start_pose[2, 3], target[2, 3], actual[2, 3],
             )
             height_error = abs(actual[2, 3] - target[2, 3])
-            if height_error > STARTUP_TCP_HEIGHT_TOLERANCE_M:
+            if height_error > episode.startup_height_tolerance_m:
                 raise RuntimeError(
                     f"initial {ik.side} TCP height error={height_error:.3f} m "
-                    f"(limit={STARTUP_TCP_HEIGHT_TOLERANCE_M:.3f} m)"
+                    f"(limit={episode.startup_height_tolerance_m:.3f} m)"
                 )
-        if distance > STARTUP_TCP_TOLERANCE_M or angle > STARTUP_ROTATION_TOLERANCE_RAD:
+        position_tolerance = STARTUP_DESCENT_POSITION_TOLERANCE_M if drop_m is not None else STARTUP_TCP_TOLERANCE_M
+        if distance > position_tolerance or angle > STARTUP_ROTATION_TOLERANCE_RAD:
             raise RuntimeError(
                 f"initial pose cannot be reached for {ik.active_joint_names[0]}, "
-                f"TCP error={distance:.3f} m (limit={STARTUP_TCP_TOLERANCE_M:.3f} m), "
+                f"TCP error={distance:.3f} m (limit={position_tolerance:.3f} m), "
                 f"rotation error={angle:.3f} rad (limit={STARTUP_ROTATION_TOLERANCE_RAD:.3f} rad)"
             )
         goals.update(solved)
@@ -198,8 +219,8 @@ def plan_initial_pose(arms, start, episode, *, position_reference_poses=None):
 def initialize_arms(bridge, arms, safety, episode, start, *, max_state_age, open_angle):
     """Set the hand orientation before solving the configured height move."""
     arm_sides = ",".join(ik.side for ik, _ in arms)
-    if episode.tcp_z_in_base_m is not None:
-        orientation_episode = replace(episode, tcp_z_in_base_m=None)
+    if episode.tcp_z_in_base_m is not None or episode.tcp_drop_m is not None:
+        orientation_episode = replace(episode, tcp_z_in_base_m=None, tcp_drop_m=None)
         targets, orientation_poses = plan_initial_pose(arms, start, orientation_episode)
         LOG.info("INITIAL_POSE_START stage=orientation arms=%s", arm_sides)
         start = move_arms(
@@ -208,7 +229,22 @@ def initialize_arms(bridge, arms, safety, episode, start, *, max_state_age, open
             expected_start=start, startup_poses=orientation_poses,
         )
         LOG.info("INITIAL_POSE_STAGE_COMPLETE stage=orientation")
-        home, startup_poses = plan_initial_pose(arms, start, episode, position_reference_poses=orientation_poses)
+        if episode.tcp_drop_m is not None:
+            reference_poses = [ik.forward(start) @ hand for ik, hand in arms]
+            for step in range(1, STARTUP_DESCENT_STEPS + 1):
+                drop_m = episode.tcp_drop_m * step / STARTUP_DESCENT_STEPS
+                LOG.info(
+                    "INITIAL_POSE_DESCENT step=%d/%d drop_m=%.3f",
+                    step, STARTUP_DESCENT_STEPS, drop_m,
+                )
+                home, startup_poses = plan_initial_pose(arms, start, episode, reference_poses=reference_poses, drop_m=drop_m)
+                start = move_arms(
+                    bridge, arms, safety, episode, home,
+                    max_state_age=max_state_age, open_angle=open_angle, open_with_arms=True,
+                    expected_start=start, startup_poses=startup_poses,
+                )
+            return home, startup_poses
+        home, startup_poses = plan_initial_pose(arms, start, episode, reference_poses=orientation_poses)
         stage = "position"
     elif episode.right_hand_rotation_in_base is not None:
         home, startup_poses = plan_initial_pose(arms, start, episode)
@@ -283,14 +319,20 @@ def move_arms(
                 _pose_errors(measured, target)
                 for measured, target in zip(measured_poses, startup_poses, strict=True)
             ]
-            if episode.tcp_z_in_base_m is not None:
-                height_error = max(abs(measured[2, 3] - episode.tcp_z_in_base_m) for measured in measured_poses)
-                if height_error > STARTUP_TCP_HEIGHT_TOLERANCE_M:
+            if episode.tcp_z_in_base_m is not None or episode.tcp_drop_m is not None:
+                height_error = max(
+                    abs(measured[2, 3] - target[2, 3])
+                    for measured, target in zip(measured_poses, startup_poses, strict=True)
+                )
+                if height_error > episode.startup_height_tolerance_m:
                     last_error = f"max TCP height error={height_error:.3f} m"
                     continue
             drift = max(distance for distance, _ in errors)
             angle = max(rotation for _, rotation in errors)
-            if drift > STARTUP_TCP_DRIFT_LIMIT_M or angle > SETTLED_ROTATION_TOLERANCE_RAD:
+            position_tolerance = (
+                STARTUP_DESCENT_POSITION_TOLERANCE_M if episode.tcp_drop_m is not None else STARTUP_TCP_DRIFT_LIMIT_M
+            )
+            if drift > position_tolerance or angle > SETTLED_ROTATION_TOLERANCE_RAD:
                 last_error = f"TCP offset={drift:.3f} m, wrist rotation error={angle:.3f} rad"
                 continue
         if open_angle is None:
