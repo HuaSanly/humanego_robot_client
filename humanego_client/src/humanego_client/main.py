@@ -18,10 +18,11 @@ from .ik import (
     motor_command_from_feedback,
     solve_ik_with_logging,
 )
+from .observation import observation_state
 from .remote import connect_remote
 from .ros_bridge import FeedbackUnavailable, RosBridgeClient
 from .runtime import RemoteChunkRunner
-from .transforms import ee_state_in_camera, rectified_optical_from_base, urdf_ee_target_from_hand, validate_transform
+from .transforms import urdf_ee_target_from_hand, validate_transform
 
 LOG = logging.getLogger("humanego_client")
 
@@ -50,10 +51,10 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
         # Head feedback is used only to locate the moving camera for the
         # current observation. Head joints are never action targets.
         T_base_from_camera_link = camera_fk.forward(joint_values)
-        T_rectified_optical_from_base = rectified_optical_from_base(
-            T_base_from_camera_link,
-            T_optical_from_urdf_camera,
-            camera.left_rectification_rotation,
+        state_vec, T_base_from_hand, T_rectified_optical_from_base = observation_state(
+            ik, joint_values, T_urdf_ee_from_hand, T_base_from_camera_link, T_optical_from_urdf_camera,
+            camera.left_rectification_rotation, feedback_state["feedback"]["feetech"][9],
+            float(robot_cfg["gripper_open_angle_rad"]),
         )
         safety.update_camera_transform(T_rectified_optical_from_base)
         if LOG.isEnabledFor(logging.DEBUG):
@@ -62,11 +63,6 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                 camera_frame,
                 np.round(T_base_from_camera_link[:3, 3], 4).tolist(),
             )
-        T_base_from_ee = ik.forward(joint_values)
-        T_base_from_hand = T_base_from_ee @ T_urdf_ee_from_hand
-        gripper = float(np.clip(1.0 - feedback_state["feedback"]["feetech"][9] /
-                                float(robot_cfg["gripper_open_angle_rad"]), 0.0, 1.0))
-        state_vec = ee_state_in_camera(T_rectified_optical_from_base, T_base_from_hand, gripper)
         features = {
             "observation.images.head_left": frame["left"],
             "observation.images.head_right": frame["right"],
@@ -271,7 +267,7 @@ def main():
 
         config, _ = load_config(args.config)
         apply_control_mode(config, args.control_mode)
-        jog_home_pose(config)
+        jog_home_pose(config, record_dir=args.record_dir)
         return
     if args.capture_home_pose:
         config, _ = load_config(args.config)

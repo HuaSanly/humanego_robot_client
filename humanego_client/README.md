@@ -45,6 +45,17 @@ Use `W/S` for X, `A/D` for Y, and `R/F` for Z. Use `J/L` for yaw, `I/K` for pitc
 
 Press Enter to save the settled pose to `home_pose.yaml` in the current directory. Each save replaces the previous export in that file. Copy its `initial_pose: null` and `home_joint_positions_rad` entries into the existing `episode` mapping in `config/client.yaml`, replacing the old entries. The XYZ and YPR comment is for reference. Press `Q` to exit before restarting the inference client.
 
+### Record one manual episode
+
+With the ROS adapter running and the regular inference client stopped, run from this directory:
+
+    conda activate humanego
+    ./launch/humanego_client.sh --jog-home-pose --control-mode execute --record-dir runs/pick_cube_001
+
+Wait for `Recording NPZ`, then use the jog keys above. Press `G` to open the right gripper, `H` to close it, and `Q` to finish recording. Use a new output directory for each episode. Choose `--control-mode record_only` to capture observations with movement and gripper commands disabled.
+
+Each numbered `.npz` contains `left` and `right` rectified RGB images (`uint8`, `480 × 640 × 3`) and the measured `state` (`float32`, `10`) in the client data contract below. Frames with unavailable or stale feedback are skipped. The recorder uses the stereo camera and local ROS bridge.
+
 ## ROS bridge protocol
 
 The ROS-side process runs in the existing ROS Noetic environment. It subscribes only to the Damiao arm and Feetech head/arm feedback topics, then publishes the complete motor vector to `/command_joint_states`; it does not perform FK or IK and does not publish end-effector targets. The HumanEgo Conda environment does not import rospy. The adapter listens on the configured ZeroMQ REP endpoint and accepts JSON requests:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 
 
 def parse_args(argv=None):
@@ -17,7 +18,16 @@ def parse_args(argv=None):
         "--jog-home-pose", action="store_true",
         help="Jog the right-hand TCP with the keyboard and save its measured home pose",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--record-dir", type=Path,
+        help="Save one jog session as numbered NPZ observations in a new directory",
+    )
+    args = parser.parse_args(argv)
+    if args.record_dir is not None and not args.jog_home_pose:
+        parser.error("--record-dir requires --jog-home-pose")
+    if args.record_dir is not None and args.control_mode is None:
+        parser.error("--record-dir requires an explicit --control-mode")
+    return args
 
 
 def apply_control_mode(config, control_mode):
