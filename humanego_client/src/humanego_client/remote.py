@@ -4,6 +4,7 @@ from contextvars import ContextVar
 import logging
 import math
 from pathlib import Path
+import time
 
 import yaml
 from lerobot.inference import RemoteInferenceConfig
@@ -38,17 +39,22 @@ class LoggedRemoteClient(RemoteClient):
     def __init__(self, transport, config, descriptor):
         super().__init__(ObservationTransport(transport), config, descriptor)
 
-    def infer(self, request, *, on_observation_sent=None, require_done=False, **kwargs):
+    def infer(self, request, *, on_observation_sent=None, on_chunk_received=None, require_done=False, **kwargs):
         callback = self.transport.on_observation_sent
         token = callback.set(on_observation_sent)
-        metadata = {} if require_done else None
+        metadata = {} if require_done or on_chunk_received is not None else None
         metadata_token = _action_metadata.set(metadata)
         try:
             chunk = super().infer(request, **kwargs)
             if metadata is None:
                 return chunk
             done = metadata.get("done_prob")
-            if type(done) not in (int, float) or not 0 <= done <= 1 or not math.isfinite(done):
+            valid_done = type(done) in (int, float) and 0 <= done <= 1 and math.isfinite(done)
+            if on_chunk_received is not None:
+                on_chunk_received(chunk, float(done) if valid_done else None, metadata["received_at"])
+            if not require_done:
+                return chunk
+            if not valid_done:
                 raise ProtocolError(ErrorCode.MALFORMED, "ACTION reply requires done_prob in [0, 1]")
             return chunk, float(done)
         finally:
@@ -59,6 +65,7 @@ class LoggedRemoteClient(RemoteClient):
         response = super()._exchange(*args, **kwargs)
         metadata = _action_metadata.get()
         if metadata is not None and response.message_type is MessageType.ACTION:
+            metadata["received_at"] = time.monotonic()
             metadata["done_prob"] = response.body.get("done_prob")
         return response
 

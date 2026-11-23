@@ -27,10 +27,15 @@ class _ObservationChunkRuntime(ChunkRuntime):
 
 
 class RemoteChunkRunner:
-    def __init__(self, client, config: dict, task: str, control_mode: str, *, episode=None):
+    def __init__(self, client, config: dict, task: str, control_mode: str, *, episode=None,
+                 trace=None, episode_id=None):
         self.client = client
         self.config = config
         self.task = task
+        self.trace = trace
+        self.episode_id = episode_id
+        self.last_action_trace = None
+        self._trace_next_chunk_step = 0
         self.ack_label = "record_ack" if control_mode == "record_only" else "publish_ack"
         self.runtime_now = time.monotonic()
         self.runtime = _ObservationChunkRuntime(
@@ -73,9 +78,43 @@ class RemoteChunkRunner:
         self.actions_abandoned = 0
         self.commands_acknowledged = 0
         self.empty_since = None
+        if self.trace is not None:
+            self.trace_event("episode_start", session_id=client.session_id, generation=client.generation,
+                             server_instance_id=client.instance_id, artifact_identity=client.artifact_identity,
+                             timeout_s=None if episode is None else episode.timeout_s,
+                             done_threshold=self.done_threshold)
+
+    def trace_event(self, event, **fields):
+        if self.trace is not None:
+            self.trace.emit(event, episode_id=self.episode_id, **fields)
+
+    def _trace_request(self, request, event, **fields):
+        if self.trace is not None:
+            self.trace_event(event, request_id=request.request_id, generation=request.generation,
+                             session_id=self.client.session_id,
+                             observation_id=request.observation.observation_id, **fields)
+
+    def _trace_chunk_received(self, chunk, done_prob, received_at):
+        provenance = chunk.provenance
+        actions = chunk.canonical_actions.detach().cpu().numpy()
+        finite = np.isfinite(actions)
+        self.trace_event(
+            "chunk_received", at=received_at, session_id=provenance.session_id,
+            generation=provenance.generation, request_id=provenance.request_id,
+            observation_id=provenance.observation_id, done_prob=done_prob,
+            actions=actions.tolist() if finite.all() else np.where(finite, actions, None).tolist(),
+            execution_steps=chunk.execution_steps,
+        )
 
     def _observation_sent(self, request, reason):
         now = time.monotonic()
+        if self.trace is not None:
+            observation = request.observation
+            self._trace_request(
+                request, "observation_sent", at=now, reason=reason, queue_steps=self.runtime.queue.qsize(),
+                captured_at_s=observation.capture_time, observation_age_s=now - observation.capture_time,
+                state=observation.features["observation.state"].tolist(),
+            )
         with self.send_lock:
             if self.closed:
                 return
@@ -143,6 +182,20 @@ class RemoteChunkRunner:
                 reason = "task_version_changed"
             else:
                 reason = "queue_merge_rejected"
+        if self.trace is not None:
+            if accepted:
+                # Aligned replacement makes this the original chunk's first queued row.
+                self._trace_next_chunk_step = trimmed
+            sent_at = self.sent_at
+            self._trace_request(
+                request, "chunk_merged", at=now, accepted=accepted, reason=reason,
+                queue_before=queue_before, queue_after=queue_after, received_steps=received,
+                trimmed_steps=trimmed, replaced_steps=replaced, added_steps=added,
+                blended_steps=0 if expired else self.runtime.last_accept.get("blended_steps", 0),
+                first_chunk_step=trimmed if accepted else None,
+                last_chunk_step=trimmed + added - 1 if accepted else None,
+                observation_age_s=age, elapsed_since_send_s=None if sent_at is None else now - sent_at,
+            )
         LOG.log(
             logging.INFO if accepted else logging.WARNING if expired or unusable else logging.ERROR,
             "CHUNK_RX req=%s elapsed=%.0fms obs_age=%.0fms received=%d added=%d rejected=%d "
@@ -169,9 +222,12 @@ class RemoteChunkRunner:
         try:
             result = future.result()
         except Exception as exc:
-            if self.timed_out():
-                return
             error = exc.code if isinstance(exc, ProtocolError) else type(exc).__name__
+            episode_timed_out = self.timed_out()
+            self._trace_request(request, "request_failed", error=str(error), episode_timed_out=episode_timed_out,
+                                sent_at_s=self.sent_at)
+            if episode_timed_out:
+                return
             if isinstance(exc, (RequestCancelled, TimeoutError)):
                 self._discard_request(request)
                 self.retrying_timeout = True
@@ -205,6 +261,8 @@ class RemoteChunkRunner:
         self.done_probability = done_probability
         self.draining = done_probability >= self.done_threshold
         if self.draining:
+            self._trace_request(request, "episode_draining", done_prob=done_probability,
+                                queue_steps=self.runtime.queue.qsize())
             LOG.info(
                 "EPISODE_DRAIN req=%s done_prob=%.4f queue=%d",
                 request.request_id[:8], self.done_probability, self.runtime.queue.qsize(),
@@ -214,10 +272,16 @@ class RemoteChunkRunner:
         # A server-side policy deadline faults the session, so a new observation
         # needs a new session. Keep the current arm target during the handshake.
         LOG.warning("OBS_DROPPED req=%s reason=remote_timeout reopening_session", request.request_id[:8])
+        if self.trace is not None:
+            self._trace_request(request, "session_reopening", discarded_steps=self.runtime.queue.qsize())
         self.runtime.invalidate()
         self.client.close()
         self.client, _ = connect_remote(self.config, self.task)
         self.runtime.generation = self.client.generation
+        if self.trace is not None:
+            self.trace_event("session_reopened", session_id=self.client.session_id, generation=self.client.generation,
+                             server_instance_id=self.client.instance_id, artifact_identity=self.client.artifact_identity,
+                             execution_steps=self.client.capabilities.execution_steps)
         self.retrying_timeout = False
         self.retry_at = time.monotonic() + self.action_interval
 
@@ -242,6 +306,17 @@ class RemoteChunkRunner:
             if self.request is not None:
                 reason = "refill" if self.actions_added else "startup"
                 self.sent_at = None
+                receive_callback = {}
+                if self.trace is not None:
+                    queued = self.runtime.queue.qsize()
+                    self._trace_request(
+                        self.request, "refill_requested", at=self.request.submitted_at, reason=reason,
+                        queue_steps=queued, buffer_s=queued * self.action_interval,
+                        configured_refill_s=float(self.config["refill_seconds"]),
+                        effective_refill_s=self.runtime.effective_refill,
+                        observation_cursor=snapshot.action_cursor, queue_cursor=self.request.continuation.cursor,
+                    )
+                    receive_callback["on_chunk_received"] = self._trace_chunk_received
                 LOG.debug(
                     "OBS_SUBMIT observation_id=%s request_id=%s",
                     snapshot.observation_id,
@@ -253,6 +328,7 @@ class RemoteChunkRunner:
                     on_observation_sent=partial(self._observation_sent, self.request, reason),
                     require_done=self.done_threshold is not None,
                     cancelled=partial(self._inference_cancelled, self.request),
+                    **receive_callback,
                 )
 
         self._raise_runtime_failure()
@@ -276,6 +352,8 @@ class RemoteChunkRunner:
 
     def _raise_runtime_failure(self):
         if self.runtime.failure is not None:
+            if self.trace is not None:
+                self.trace_event("runtime_failed", reason=self.runtime.failure)
             LOG.error(
                 "RUNTIME_FAILED reason=%r pending=%s",
                 self.runtime.failure,
@@ -291,6 +369,9 @@ class RemoteChunkRunner:
         if item is None:
             if not self.draining and self.actions_popped and self.empty_since is None:
                 self.empty_since = time.monotonic()
+                if self.trace is not None:
+                    self.trace_event("queue_empty", at=self.empty_since,
+                                     pending_request_id=self.request.request_id if self.request else None)
                 LOG.warning("QUEUE_EMPTY queue=0 pending=%s", self._pending_label(self.empty_since))
             return None
         action, provenance = item
@@ -300,7 +381,19 @@ class RemoteChunkRunner:
         action = np.asarray(action, dtype=np.float32)
         if action.shape != (10,):
             raise ValueError(f"runtime produced action with unexpected shape {action.shape}")
+        if self.trace is not None:
+            self.last_action_trace = {
+                "session_id": provenance.session_id, "generation": provenance.generation,
+                "request_id": provenance.request_id, "observation_id": provenance.observation_id,
+                "action_index": self.actions_popped, "chunk_step": self._trace_next_chunk_step,
+            }
+            self._trace_next_chunk_step += 1
+            self.trace_event("action_dequeued", action=action.tolist(), queue_steps=self.runtime.queue.qsize(),
+                             **self.last_action_trace)
         if self.empty_since is not None:
+            if self.trace is not None:
+                self.trace_event("queue_resumed", request_id=provenance.request_id,
+                                 waited_s=time.monotonic() - self.empty_since, queue_steps=self.runtime.queue.qsize())
             LOG.info(
                 "QUEUE_RESUMED req=%s waited=%.3fs queue=%d",
                 provenance.request_id[:8],
@@ -355,6 +448,11 @@ class RemoteChunkRunner:
                         if dropped == len(remaining_provenance) and runtime.pending is None:
                             runtime._last_anchor = None
         if dropped:
+            if self.trace is not None:
+                self.trace_event("queue_expired", at=now, discarded_steps=dropped, queue_steps=queue.qsize(),
+                                 request_id=remaining_provenance[0].request_id,
+                                 first_chunk_step=self._trace_next_chunk_step)
+                self._trace_next_chunk_step += dropped
             LOG.log(
                 logging.WARNING if self.actions_expired == 0 else logging.DEBUG,
                 "QUEUE_EXPIRED discarded=%d remaining=%d",
@@ -411,12 +509,23 @@ class RemoteChunkRunner:
         self.cancelled.set()
         self._log_observation_sent()
         remaining = self.runtime.queue.qsize()
+        if self.request is not None:
+            self._trace_request(self.request, "request_discarded", reason="episode_closed")
         # Runtime faults can clear the accepted queue internally before teardown.
         cleared_runtime = (
             self.actions_added - self.actions_popped - self.actions_expired - self.actions_replaced - remaining
         )
         self.runtime.invalidate(held=True)
         self.executor.shutdown(wait=False, cancel_futures=True)
+        self.trace_event(
+            "episode_end", reason=reason, done_prob=self.done_probability,
+            observations_sent=self.observations_sent, chunks_processed=self.chunks_received,
+            steps_received=self.actions_received, steps_added=self.actions_added,
+            steps_expired=self.actions_expired, steps_replaced=self.actions_replaced,
+            steps_cleared_by_runtime=cleared_runtime, steps_cleared_on_stop=remaining,
+            steps_dequeued=self.actions_popped, steps_abandoned=self.actions_abandoned,
+            commands_acknowledged=self.commands_acknowledged,
+        )
         LOG.info(
             "STOP reason=%r obs_sent=%d chunks=%d received=%d added=%d rejected=%d expired=%d replaced=%d "
             "cleared_runtime=%d cleared_on_stop=%d popped=%d %s=%d",

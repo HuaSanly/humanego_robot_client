@@ -9,6 +9,7 @@ def parse_args(argv=None):
     parser.add_argument("--config", required=True)
     parser.add_argument("--control-mode", choices=("record_only", "execute"))
     parser.add_argument("--log-level", choices=("INFO", "DEBUG"), default="INFO")
+    parser.add_argument("--trace-dir", type=Path, help="Write a numeric inference trace under this directory")
     home_mode = parser.add_mutually_exclusive_group()
     home_mode.add_argument(
         "--capture-home-pose", action="store_true",
@@ -27,6 +28,8 @@ def parse_args(argv=None):
         parser.error("--record-dir requires --jog-home-pose")
     if args.record_dir is not None and args.control_mode is None:
         parser.error("--record-dir requires an explicit --control-mode")
+    if args.trace_dir is not None and (args.jog_home_pose or args.capture_home_pose):
+        parser.error("--trace-dir is for the inference client")
     return args
 
 

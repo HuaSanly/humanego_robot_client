@@ -19,9 +19,10 @@ from .ik import (
     solve_ik_with_logging,
 )
 from .observation import observation_state
-from .remote import connect_remote
+from .remote import CHUNK_MERGE, connect_remote
 from .ros_bridge import FeedbackUnavailable, RosBridgeClient
 from .runtime import RemoteChunkRunner
+from .trace import RunTrace
 from .transforms import urdf_ee_target_from_hand, validate_transform
 
 LOG = logging.getLogger("humanego_client")
@@ -34,6 +35,7 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
     max_observation_age = float(config["server"]["max_observation_age_s"])
     period = 1.0 / float(control["action_hz"])
     next_tick = time.monotonic()
+    last_feedback_at = None
     while not runner.timed_out():
         if runner.finished_draining():
             return "model_done"
@@ -41,10 +43,12 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
         try:
             feedback_state = bridge.get_state(float(config["ipc"]["max_state_age_s"]))
         except FeedbackUnavailable as exc:
+            runner.trace_event("observation_dropped", reason="feedback_unavailable", camera_at_s=frame["captured_at"])
             LOG.debug("OBS_DROPPED reason=%s", exc)
             continue
         captured_at = min(frame["captured_at"], feedback_state["captured_at"])
         if time.monotonic() - captured_at > max_observation_age:
+            runner.trace_event("observation_dropped", reason="stale_camera_or_robot_state", captured_at_s=captured_at)
             LOG.debug("OBS_DROPPED reason=stale_camera_or_robot_state")
             continue
         joint_values = joint_feedback_map(feedback_state["feedback"])
@@ -56,6 +60,14 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
             camera.left_rectification_rotation, feedback_state["feedback"]["feetech"][9],
             float(robot_cfg["gripper_open_angle_rad"]),
         )
+        if runner.trace is not None and feedback_state["captured_at"] != last_feedback_at:
+            last_feedback_at = feedback_state["captured_at"]
+            runner.trace_event(
+                "robot_feedback", captured_at_s=last_feedback_at,
+                damiao_rad=feedback_state["feedback"]["damiao"].tolist(),
+                feetech_rad=feedback_state["feedback"]["feetech"].tolist(),
+                T_base_from_hand=T_base_from_hand.tolist(), measured_grasp=float(state_vec[9]),
+            )
         safety.update_camera_transform(T_rectified_optical_from_base)
         if LOG.isEnabledFor(logging.DEBUG):
             LOG.debug(
@@ -78,7 +90,10 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                 action_index = runner.actions_popped
                 try:
                     target_hand, grasp = safety.filter(action, T_base_from_hand)
-                except Exception:
+                except Exception as exc:
+                    if runner.trace is not None:
+                        runner.trace_event("action_rejected", stage="safety", error=type(exc).__name__,
+                                           **runner.last_action_trace)
                     LOG.exception("action safety rejected action=%d", action_index)
                     raise
                 LOG.debug(
@@ -86,21 +101,41 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                     action_index,
                     grasp,
                 )
-                target_ee = urdf_ee_target_from_hand(target_hand, T_urdf_ee_from_hand)
-                joint_targets = solve_ik_with_logging(
-                    ik,
-                    target_ee,
-                    joint_values,
-                    float(control["max_joint_delta_rad"]),
-                    action_index,
-                )
-                command = motor_command_from_feedback(feedback_state["feedback"], joint_targets, grasp,
-                                                      float(robot_cfg["gripper_open_angle_rad"]))
+                stage = "ik"
+                try:
+                    target_ee = urdf_ee_target_from_hand(target_hand, T_urdf_ee_from_hand)
+                    joint_targets = solve_ik_with_logging(
+                        ik,
+                        target_ee,
+                        joint_values,
+                        float(control["max_joint_delta_rad"]),
+                        action_index,
+                    )
+                    stage = "motor_command"
+                    command = motor_command_from_feedback(feedback_state["feedback"], joint_targets, grasp,
+                                                          float(robot_cfg["gripper_open_angle_rad"]))
+                except Exception as exc:
+                    if runner.trace is not None:
+                        runner.trace_event("action_rejected", stage=stage, error=type(exc).__name__,
+                                           **runner.last_action_trace)
+                    raise
                 if runner.timed_out():
                     runner.actions_abandoned += 1
+                    if runner.trace is not None:
+                        runner.trace_event("action_rejected", stage="dispatch", reason="episode_timeout",
+                                           **runner.last_action_trace)
                     break
                 try:
-                    bridge.send_command(command, control["mode"])
+                    if runner.trace is None:
+                        bridge.send_command(command, control["mode"])
+                    else:
+                        bridge.send_command(
+                            command, control["mode"], action_context={
+                                **runner.last_action_trace, "control_tick_at_s": now,
+                                "feedback_captured_at_s": feedback_state["captured_at"],
+                                "T_base_from_target_hand": target_hand.tolist(), "target_grasp": float(grasp),
+                            },
+                        )
                 except Exception as exc:
                     LOG.exception(
                         "COMMAND_FAILED action=%d mode=%s ack=%s motor_count=%d",
@@ -126,11 +161,37 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
     return "timeout"
 
 
-def run(config_path: str, control_mode: str | None = None):
+def run(config_path: str, control_mode: str | None = None, *, trace_dir=None):
     config, _ = load_config(config_path)
     apply_control_mode(config, control_mode)
+    if trace_dir is None:
+        return _run(config)
+    trace = RunTrace(trace_dir)
+    try:
+        return _run(config, trace=trace)
+    except BaseException as exc:
+        trace.emit("run_failed", error=type(exc).__name__)
+        raise
+    finally:
+        trace.close()
+
+
+def _run(config, *, trace=None):
     robot_cfg = config["robot"]
     control = config["control"]
+    if trace is not None:
+        server_cfg = config["server"]
+        trace.emit(
+            "run_config", task=server_cfg["task"], mode=control["mode"],
+            action_hz=float(control["action_hz"]), action_interval_s=float(server_cfg["action_interval_s"]),
+            chunk_merge=CHUNK_MERGE,
+            refill_s=float(server_cfg["refill_seconds"]), max_observation_age_s=float(server_cfg["max_observation_age_s"]),
+            action_timeout_s=float(server_cfg["action_timeout_s"]), base_frame=robot_cfg["base_frame"],
+            policy_pose_frame="left_rectified_optical", position_unit="m", joint_unit="rad",
+            state_and_action_order=["x", "y", "z", "R00", "R01", "R10", "R11", "R20", "R21", "grasp"],
+            motor_order=[f"{group}_motor{index}" for group, count in (("eyou", 3), ("damiao", 8), ("feetech", 10))
+                         for index in range(1, count + 1)],
+        )
     max_state_age = float(config["ipc"]["max_state_age_s"])
     camera_cfg = load_yaml(config["camera_config"])
     stereo, hand_eye = load_calibrations(config["calibration_dir"])
@@ -148,7 +209,7 @@ def run(config_path: str, control_mode: str | None = None):
     arms = [(ik, T_urdf_ee_from_hand)]
     active_joint_names = [name for arm, _ in arms for name in arm.active_joint_names]
     episode = EpisodeConfig.load(config.get("episode"), control["mode"], active_joint_names)
-    bridge = RosBridgeClient(config["ipc"]["endpoint"], int(config["ipc"]["timeout_ms"]))
+    bridge = RosBridgeClient(config["ipc"]["endpoint"], int(config["ipc"]["timeout_ms"]), trace=trace)
     remote = runner = camera = None
     safety = None
     stop_reason = "normal"
@@ -167,6 +228,10 @@ def run(config_path: str, control_mode: str | None = None):
                 config["server"].get("endpoint", "<server config>"),
             )
             raise
+        if trace is not None:
+            trace.emit("session_opened", session_id=remote.session_id, generation=remote.generation,
+                       server_instance_id=remote.instance_id, artifact_identity=remote.artifact_identity,
+                       execution_steps=remote.capabilities.execution_steps)
         LOG.info(
             "connected; control mode=%s action_hz=%.2f action_timeout_s=%.2f",
             control["mode"],
@@ -176,6 +241,9 @@ def run(config_path: str, control_mode: str | None = None):
         home = episode.home_joint_positions_rad if episode is not None else None
         startup_poses = None
         if episode is not None and control["mode"] == "execute":
+            if trace is not None:
+                bridge.trace_context = {"episode_id": 1, "phase": "startup"}
+                trace.emit("phase_start", **bridge.trace_context)
             LOG.info("INITIAL_POSE_WAIT waiting_for=stable_head_and_active_arm_feedback")
             state = wait_for_stable_feedback(bridge, max_state_age, active_joint_names, include_head=True)
             start = joint_feedback_map(state["feedback"])
@@ -185,12 +253,17 @@ def run(config_path: str, control_mode: str | None = None):
                 open_angle=float(robot_cfg["gripper_open_angle_rad"]),
             )
             LOG.info("INITIAL_POSE_COMPLETE")
+            if trace is not None:
+                trace.emit("phase_end", status="complete", **bridge.trace_context)
         # Open the stream after the startup move so the first observation cannot
         # pick up queued images captured before the arms settled.
         camera = USBStereoCamera(camera_cfg, stereo)
         round_index = 1
         while True:
-            runner = RemoteChunkRunner(remote, config["server"], config["server"]["task"], control["mode"], episode=episode)
+            if trace is not None:
+                bridge.trace_context = {"episode_id": round_index, "phase": "policy"}
+            runner = RemoteChunkRunner(remote, config["server"], config["server"]["task"], control["mode"],
+                                       episode=episode, trace=trace, episode_id=round_index)
             safety = ActionSafety(control, np.eye(4))
             if episode is not None:
                 LOG.info("EPISODE_START round=%d generation=%d timeout_s=%.1f", round_index, remote.generation, episode.timeout_s)
@@ -207,8 +280,12 @@ def run(config_path: str, control_mode: str | None = None):
                 remaining + runner.actions_abandoned,
             )
             if control["mode"] == "record_only":
+                runner.trace_event("phase_skipped", phase="reset", reason="record_only")
                 LOG.info("RESET_SKIPPED round=%d mode=record_only", round_index)
             else:
+                if trace is not None:
+                    bridge.trace_context = {"episode_id": round_index, "phase": "reset"}
+                    trace.emit("phase_start", **bridge.trace_context)
                 LOG.info("RESET_START round=%d", round_index)
                 try:
                     move_arms(
@@ -217,16 +294,21 @@ def run(config_path: str, control_mode: str | None = None):
                         open_angle=float(robot_cfg["gripper_open_angle_rad"]),
                         startup_poses=startup_poses,
                     )
-                except Exception:
+                except Exception as exc:
+                    runner.trace_event("phase_end", phase="reset", status="failed", error=type(exc).__name__)
                     LOG.exception("RESET_FAILED round=%d", round_index)
                     raise
                 LOG.info("RESET_COMPLETE round=%d", round_index)
+                runner.trace_event("phase_end", phase="reset", status="complete")
             if episode.repeat_delay_s is None:
                 break
             LOG.info("EPISODE_WAIT round=%d delay_s=%.2f", round_index, episode.repeat_delay_s)
             time.sleep(episode.repeat_delay_s)
             runner.wait_for_worker()
             remote.control("reset", remote.generation + 1)
+            if trace is not None:
+                trace.emit("session_reset", episode_id=round_index + 1, session_id=remote.session_id,
+                           generation=remote.generation)
             camera = USBStereoCamera(camera_cfg, stereo)
             round_index += 1
     except KeyboardInterrupt:
@@ -279,7 +361,7 @@ def main():
             bridge.close()
         print(yaml.safe_dump({"home_joint_positions_rad": angles}, sort_keys=False), end="")
         return
-    run(args.config, args.control_mode)
+    run(args.config, args.control_mode, trace_dir=args.trace_dir)
 
 
 if __name__ == "__main__":

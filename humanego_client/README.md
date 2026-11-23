@@ -70,6 +70,30 @@ The ROS topic names and fixed motor order were read from `robot_ego_client`; its
 
 The client sends RGB uint8 arrays shaped [480,640,3] for each rectified eye and a hand state `[x,y,z,R00,R01,R10,R11,R20,R21,gripper]` in left rectified optical coordinates (X image-right, Y image-down, Z forward). With the right wrist camera facing up and the fingertips pointing forward, hand +X runs left to right along the slide rail (JawBlock02 to JawBlock01), +Y runs from the finger roots to the fingertips, and +Z points up along X × Y. The hand origin is 15 mm back along −Y from the midpoint between the two fingertips at the nominal closed position. The fixed `robot.T_urdf_ee_from_hand` transform in `config/client.yaml` converts between this model frame and the URDF `LinearclampinggripperJZ01_Link` frame. State is transformed into the hand frame before transmission, and returned hand-frame targets are transformed back to the URDF end-effector frame before local IK. The server returns 50 absolute actions of the same pose layout plus continuous grasp. Positions are metres. Waist joints use the fixed zero pose for FK and commands. Each target is checked against Cartesian and joint limits, then assembled into the full motor vector.
 
+## Numeric inference trace
+
+Enable the trace when launching the inference client from this directory:
+
+    conda activate humanego
+    ./launch/humanego_client.sh --control-mode record_only --trace-dir runs/client_trace
+
+Use `--control-mode execute` to record a supervised robot run. Each launch writes one `events.jsonl` inside a new run directory. The trace stores numeric state, actions and timing. Image data stays out of the trace. When the option is omitted, the client uses its normal terminal logs.
+
+| Event | What it records |
+| --- | --- |
+| `refill_requested`, `observation_sent` | Startup or refill decision, queue depth, configured and effective refill threshold, observation cursor, and the exact 10-value state published with the observation. |
+| `chunk_received`, `chunk_merged` | Full decoded canonical action matrix, completion probability if valid, receipt time, then the aligned merge decision and counts for trimmed, replaced and added steps. A received chunk can be rejected without entering the queue. |
+| `action_dequeued`, `action_rejected` | The actual dequeued action and its source row, plus the reason when safety, IK, command construction or the episode deadline prevents dispatch. |
+| `command_sent`, `command_result` | Exact 21-motor vector sent to the bridge, phase (startup, policy or reset), policy TCP and grasp targets when applicable, then the bridge result. Join these rows by `command_id`. |
+| `robot_feedback` | Measured joint positions and grasp, feedback time, and FK hand pose in the base frame from the policy control loop. |
+| Queue, request and session events | Empty and resumed queues, expired steps, failed or discarded requests, session resets and reconnects, and episode totals. |
+
+Each row has a sequence number `seq` and a local monotonic timestamp `t_mono_s`. Use `episode_id` to select a round and `(session_id, generation, request_id)` to connect an observation, its reply, the merge and the actions. `chunk_step` is a zero-based row in `chunk_received.actions`. `command_sent.feedback_captured_at_s` identifies the feedback sample used to calculate the command. The header records both coordinate frames, units, vector ordering and run settings. Clients and servers can join by request identity and compute local elapsed times using their own clocks.
+
+`published` means the bridge reported publication to ROS. Compare command targets with later `robot_feedback` to assess motion. `recorded` is the bridge's dry-run response. `unknown` can mean the command reached the bridge but the client did not receive a usable acknowledgment. A timeout during the local send has status `not_sent`.
+
+The background writer batches disk output and reports dropped events if its queue fills. On normal shutdown, `trace_end` reports `complete` and `dropped_events`. Treat a missing footer, `complete: false`, or a write error in the terminal as an incomplete capture.
+
 ## Checks
 
 If test files are available locally, run them with:

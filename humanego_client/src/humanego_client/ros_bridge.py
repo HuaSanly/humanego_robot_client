@@ -12,15 +12,21 @@ class FeedbackUnavailable(TimeoutError):
     """The adapter cannot provide a fresh robot state yet."""
 
 
+class CommandRejected(RuntimeError):
+    """The adapter explicitly rejected a command."""
+
+
 class RosBridgeClient:
     """ZeroMQ client for a ROS-side adapter; no ROS imports enter this environment."""
 
-    def __init__(self, endpoint: str, timeout_ms: int = 100):
+    def __init__(self, endpoint: str, timeout_ms: int = 100, *, trace=None):
         self.context = zmq.Context.instance()
         self.endpoint = endpoint
         self.timeout_ms = timeout_ms
         self.socket = self._open_socket()
         self.sequence = 0
+        self.trace = trace
+        self.trace_context = {}
 
     def _open_socket(self):
         socket = self.context.socket(zmq.REQ)
@@ -30,12 +36,14 @@ class RosBridgeClient:
         socket.connect(self.endpoint)
         return socket
 
-    def _request(self, operation: str, **payload):
+    def _request(self, operation: str, *, on_sent=None, **payload):
         self.sequence += 1
         request = {"protocol": "humanego_ros_bridge_v1", "id": uuid.uuid4().hex,
                    "sequence": self.sequence, "operation": operation, **payload}
         try:
             self.socket.send_json(request)
+            if on_sent is not None:
+                on_sent()
             reply = self.socket.recv_json()
         except zmq.error.Again as exc:
             if operation == "get_state":
@@ -49,7 +57,7 @@ class RosBridgeClient:
             message = f"ROS bridge rejected {operation}: {reply.get('error', 'unknown error')}"
             if operation == "get_state":
                 raise FeedbackUnavailable(message)
-            raise RuntimeError(message)
+            raise CommandRejected(message)
         return reply
 
     def get_state(self, max_age_s: float, *, require_motor_timestamps: bool = False) -> dict:
@@ -79,11 +87,36 @@ class RosBridgeClient:
             result["motor_feedback_at"] = motor_stamps
         return result
 
-    def send_command(self, motor_positions: np.ndarray, mode: str) -> None:
+    def send_command(self, motor_positions: np.ndarray, mode: str, *, action_context=None) -> None:
         if mode not in {"record_only", "execute"}:
             raise ValueError(f"unsupported control mode {mode}")
         operation = "record_command" if mode == "record_only" else "publish_command"
-        self._request(operation, motor_positions=np.asarray(motor_positions, dtype=np.float64).tolist())
+        positions = np.asarray(motor_positions, dtype=np.float64).tolist()
+        if self.trace is None:
+            self._request(operation, motor_positions=positions)
+            return
+
+        context = {**self.trace_context, "command_id": self.sequence + 1, "mode": mode, "operation": operation}
+        sent_at = None
+
+        def on_sent():
+            nonlocal sent_at
+            sent_at = time.monotonic()
+            self.trace.emit("command_sent", at=sent_at, motor_positions_rad=positions,
+                            **context, **(action_context or {}))
+
+        try:
+            reply = self._request(operation, on_sent=on_sent, motor_positions=positions)
+        except BaseException as exc:
+            status = "not_sent" if sent_at is None else "unknown"
+            if isinstance(exc, CommandRejected):
+                status = "rejected"
+            self.trace.emit("command_result", status=status, error=type(exc).__name__, sent_at_s=sent_at, **context)
+            raise
+        ack = "recorded" if mode == "record_only" else "published"
+        now = time.monotonic()
+        self.trace.emit("command_result", at=now, status=ack if reply.get(ack) is True else "unknown",
+                        sent_at_s=sent_at, ack_latency_s=now - sent_at, **context)
 
     def close(self) -> None:
         self.socket.close(linger=0)
