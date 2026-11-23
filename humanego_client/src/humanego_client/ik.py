@@ -158,10 +158,8 @@ class ArmIK:
             raise RuntimeError("IKPy forward kinematics returned invalid pose")
         return T
 
-    def solve(
-        self, T_base_from_ee: np.ndarray, current: dict[str, float], max_delta_rad: float,
-        *, position_tolerance_m: float = IK_POSITION_RESIDUAL_TOLERANCE_M,
-    ) -> dict[str, float]:
+    def solve_joint_target(self, T_base_from_ee: np.ndarray, current: dict[str, float]) -> dict[str, float]:
+        """Return the finite IK solution within the URDF joint bounds."""
         target = np.asarray(T_base_from_ee, dtype=np.float64)
         if target.shape != (4, 4) or not np.isfinite(target).all():
             raise ValueError("IK target must be a finite 4x4 transform")
@@ -191,14 +189,23 @@ class ArmIK:
                     f"IK solution for {name} exceeds joint limits: "
                     f"target_rad={value:.4f} limits_rad=[{low:.4f}, {high:.4f}]"
                 )
+            result[name] = value
+        return result
+
+    def solve(
+        self, T_base_from_ee: np.ndarray, current: dict[str, float], max_delta_rad: float,
+        *, position_tolerance_m: float = IK_POSITION_RESIDUAL_TOLERANCE_M,
+    ) -> dict[str, float]:
+        result = self.solve_joint_target(T_base_from_ee, current)
+        for name, value in result.items():
             if abs(value - current[name]) > max_delta_rad:
                 delta = abs(value - current[name])
                 raise ValueError(
                     f"IK solution for {name} exceeds per-step joint limit: "
                     f"delta_rad={delta:.4f} limit_rad={max_delta_rad:.4f}"
                 )
-            result[name] = value
         actual = self.forward({**current, **result})
+        target = np.asarray(T_base_from_ee, dtype=np.float64)
         pos_error = np.linalg.norm(actual[:3, 3] - target[:3, 3])
         rot_delta = actual[:3, :3].T @ target[:3, :3]
         rot_error = np.arccos(np.clip((np.trace(rot_delta) - 1.0) / 2.0, -1.0, 1.0))

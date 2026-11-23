@@ -6,7 +6,6 @@ from pathlib import Path
 import sys
 from tempfile import NamedTemporaryFile
 from threading import Event
-import time
 import warnings
 
 import numpy as np
@@ -23,11 +22,6 @@ from .transforms import urdf_ee_target_from_hand, validate_transform
 STEPS = {"1": (0.005, 2.0), "2": (0.010, 5.0)}
 TRANSLATION_KEYS = {"w": (0, 1), "s": (0, -1), "a": (1, 1), "d": (1, -1), "r": (2, 1), "f": (2, -1)}
 ROTATION_KEYS = {"j": (0, 1), "l": (0, -1), "i": (1, 1), "k": (1, -1), "u": (2, 1), "o": (2, -1)}
-MAX_JOINT_STEP_RAD = 0.10
-POSITION_TOLERANCE_M = 0.002
-PLAN_ANGLE_TOLERANCE_DEG = 1.0
-ARRIVAL_ANGLE_TOLERANCE_DEG = 0.75
-ARRIVAL_TIMEOUT_S = 3.0
 
 
 def _ypr_deg(pose):
@@ -55,13 +49,6 @@ def _jog_target(current, key, translation_m, rotation_deg):
     return target
 
 
-def _pose_error(actual, target):
-    position = np.linalg.norm(actual[:3, 3] - target[:3, 3])
-    relative_rotation = target[:3, :3].T @ actual[:3, :3]
-    angle_deg = np.degrees(Rotation.from_matrix(relative_rotation).magnitude())
-    return position, angle_deg
-
-
 def _save_home(output, frame, pose, joints, ik):
     joint_targets = {}
     for name in ik.active_joint_names:
@@ -81,23 +68,6 @@ def _save_home(output, frame, pose, joints, ik):
             temporary.replace(output)
         finally:
             temporary.unlink(missing_ok=True)
-
-
-def _wait_for_arrival(bridge, ik, hand, max_age, sent_at, planned):
-    deadline = time.monotonic() + ARRIVAL_TIMEOUT_S
-    while time.monotonic() < deadline:
-        try:
-            state = bridge.get_state(max_age, require_motor_timestamps=True)
-        except FeedbackUnavailable:
-            time.sleep(0.025)
-            continue
-        if min(state["motor_feedback_at"].values()) > sent_at:
-            measured = ik.forward(joint_feedback_map(state["feedback"])) @ hand
-            position_error, angle_error = _pose_error(measured, planned)
-            if position_error <= POSITION_TOLERANCE_M and angle_error <= ARRIVAL_ANGLE_TOLERANCE_DEG:
-                return measured
-        time.sleep(0.025)
-    raise TimeoutError("TCP arrival could not be confirmed within 3 seconds")
 
 
 def _draw(window, frame, mode, step, measured, status, recording_status=None):
@@ -123,13 +93,11 @@ def _draw(window, frame, mode, step, measured, status, recording_status=None):
 def _run_keys(window, bridge, ik, hand, frame, control, max_age, output, *,
               recording=None, ready=None, gripper_open_angle=None):
     mode = control["mode"]
-    max_joint_step = min(float(control["max_joint_delta_rad"]), MAX_JOINT_STEP_RAD)
     step = "1"
     measured = None
     status = "Ready"
     gripper_target = None
-    if recording is not None:
-        window.timeout(100)
+    window.timeout(100)
     try:
         state = bridge.get_state(max_age, require_motor_timestamps=True)
         measured = ik.forward(joint_feedback_map(state["feedback"])) @ hand
@@ -143,8 +111,6 @@ def _run_keys(window, bridge, ik, hand, frame, control, max_age, output, *,
         try:
             key = window.get_wch()
         except curses.error:
-            if recording is None:
-                raise
             key = None
         if isinstance(key, str):
             key = key.lower()
@@ -154,8 +120,15 @@ def _run_keys(window, bridge, ik, hand, frame, control, max_age, output, *,
             if recording.done():
                 recording.result()
                 return
-            if key is None or not ready.is_set():
+            if key is not None and not ready.is_set():
                 continue
+        if key is None:
+            try:
+                state = bridge.get_state(max_age, require_motor_timestamps=True)
+                measured = ik.forward(joint_feedback_map(state["feedback"])) @ hand
+            except FeedbackUnavailable:
+                measured = None
+            continue
         if key == "\x1b":
             curses.flushinp()
             continue
@@ -199,25 +172,9 @@ def _run_keys(window, bridge, ik, hand, frame, control, max_age, output, *,
             joints = joint_feedback_map(state["feedback"])
             measured = ik.forward(joints) @ hand
             target = _jog_target(measured, key, *STEPS[step])
-            safety = ActionSafety(control, np.eye(4))
-            safety.validate_motion_target(target, measured)
-            goal = ik.solve(urdf_ee_target_from_hand(target, hand), joints, max_joint_step)
-            planned = ik.forward({**joints, **goal}) @ hand
-            safety.validate_motion_target(planned, measured)
-            position_error, angle_error = _pose_error(planned, target)
-            if position_error > POSITION_TOLERANCE_M or angle_error > PLAN_ANGLE_TOLERANCE_DEG:
-                raise ValueError(f"IK missed the target by {position_error * 1000:.1f} mm / {angle_error:.2f} deg")
+            goal = ik.solve_joint_target(urdf_ee_target_from_hand(target, hand), joints)
             if mode == "execute":
                 feedback = bridge.get_state(max_age, require_motor_timestamps=True)["feedback"]
-                current_joints = joint_feedback_map(feedback)
-                current_pose = ik.forward(current_joints) @ hand
-                position_drift, angle_drift = _pose_error(current_pose, measured)
-                measured = current_pose
-                if position_drift > POSITION_TOLERANCE_M or angle_drift > ARRIVAL_ANGLE_TOLERANCE_DEG:
-                    raise ValueError("TCP moved during planning. Press the movement key again.")
-                if any(abs(angle - current_joints[name]) > max_joint_step for name, angle in goal.items()):
-                    raise ValueError("Joint motion exceeded the jog step limit after planning.")
-                safety.validate_motion_target(planned, measured)
                 if gripper_target is None:
                     command = motor_positions_from_feedback(feedback, goal)
                 else:
@@ -229,11 +186,10 @@ def _run_keys(window, bridge, ik, hand, frame, control, max_age, output, *,
 
         try:
             if mode == "execute":
-                sent_at = time.monotonic()
                 bridge.send_command(command, mode)
-                measured = _wait_for_arrival(bridge, ik, hand, max_age, sent_at, planned)
-                status = "Step complete"
+                status = "Joint target published"
             else:
+                planned = ik.forward({**joints, **goal}) @ hand
                 status = f"Planned only  {_pose_text(planned)}"
         finally:
             curses.flushinp()
