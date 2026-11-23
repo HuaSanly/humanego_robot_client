@@ -13,10 +13,11 @@ from scipy.spatial.transform import Rotation
 import yaml
 
 from .action_safety import ActionSafety
+from .config import right_hand_transform
 from .episode import wait_for_stable_feedback
 from .ik import RightArmIK, joint_feedback_map, motor_command_from_feedback, motor_positions_from_feedback
 from .ros_bridge import FeedbackUnavailable, RosBridgeClient
-from .transforms import urdf_ee_target_from_hand, validate_transform
+from .transforms import urdf_ee_target_from_hand
 
 
 STEPS = {"1": (0.005, 2.0), "2": (0.010, 5.0)}
@@ -220,7 +221,7 @@ def jog_home_pose(config, *, record_dir=None):
         raise SystemExit("--jog-home-pose requires an interactive terminal")
     robot = config["robot"]
     frame = robot["base_frame"]
-    hand = validate_transform(robot["T_urdf_ee_from_hand"], "T_urdf_ee_from_hand")
+    hand = right_hand_transform(robot)
     ik = RightArmIK(robot["urdf_path"], frame, robot["right_ee_frame"], robot["active_joint_names"])
     ipc = config["ipc"]
     bridge = RosBridgeClient(ipc["endpoint"], int(ipc["timeout_ms"]))

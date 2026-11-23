@@ -9,7 +9,7 @@ import yaml
 from .action_safety import ActionSafety
 from .camera import USBStereoCamera
 from .cli import apply_control_mode, parse_args
-from .config import load_calibrations, load_config, load_yaml
+from .config import load_calibrations, load_config, load_yaml, right_hand_transform
 from .episode import EpisodeConfig, capture_home_pose, initialize_arms, move_arms, wait_for_stable_feedback
 from .ik import (
     RightArmIK,
@@ -195,9 +195,7 @@ def _run(config, *, trace=None):
     max_state_age = float(config["ipc"]["max_state_age_s"])
     camera_cfg = load_yaml(config["camera_config"])
     stereo, hand_eye = load_calibrations(config["calibration_dir"])
-    T_urdf_ee_from_hand = validate_transform(
-        robot_cfg["T_urdf_ee_from_hand"], "T_urdf_ee_from_hand"
-    )
+    T_urdf_ee_from_hand = right_hand_transform(robot_cfg)
     ik = RightArmIK(robot_cfg["urdf_path"], robot_cfg["base_frame"], robot_cfg["right_ee_frame"],
                     robot_cfg["active_joint_names"])
     camera_fk = URDFFrameFK(

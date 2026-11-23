@@ -5,6 +5,8 @@ from typing import Any
 
 import yaml
 
+from .transforms import validate_transform
+
 
 def load_config(path: str | Path) -> tuple[dict[str, Any], Path]:
     config_path = Path(path).resolve()
@@ -34,6 +36,14 @@ def require_finite_matrix(value: Any, shape: tuple[int, ...], name: str):
     if matrix.shape != shape or not np.isfinite(matrix).all():
         raise ValueError(f"{name} must be a finite matrix with shape {shape}")
     return matrix
+
+
+def right_hand_transform(robot: dict[str, Any]):
+    """Map the configured right-hand frame into the URDF gripper frame."""
+    transform = validate_transform(robot["T_urdf_ee_from_hand"], "T_urdf_ee_from_hand").copy()
+    offset = require_finite_matrix(robot.get("origin_offset_m", [0.0, 0.0, 0.0]), (3,), "robot.origin_offset_m")
+    transform[:3, 3] += transform[:3, :3] @ offset
+    return transform
 
 
 def load_calibrations(directory: str | Path):

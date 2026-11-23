@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 
 from .camera import USBStereoCamera
-from .config import load_calibrations, load_yaml
+from .config import load_calibrations, load_yaml, right_hand_transform
 from .ik import RightArmIK, URDFFrameFK, joint_feedback_map
 from .observation import observation_state
 from .ros_bridge import FeedbackUnavailable, RosBridgeClient
@@ -21,7 +21,7 @@ def record_observations(config, output, stop, ready):
     if (int(camera_config["output_width"]), int(camera_config["output_height"])) != (640, 480):
         raise ValueError("HumanEgo recordings require 640x480 rectified images")
     stereo, hand_eye = load_calibrations(config["calibration_dir"])
-    hand = validate_transform(robot["T_urdf_ee_from_hand"], "T_urdf_ee_from_hand")
+    hand = right_hand_transform(robot)
     optical = validate_transform(hand_eye["T_optical_from_urdf_camera"], "T_optical_from_urdf_camera")
     arm_fk = RightArmIK(robot["urdf_path"], robot["base_frame"], robot["right_ee_frame"],
                         robot["active_joint_names"])
