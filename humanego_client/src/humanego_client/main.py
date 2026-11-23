@@ -9,7 +9,7 @@ import yaml
 from .action_safety import ActionSafety
 from .camera import USBStereoCamera
 from .cli import apply_control_mode, parse_args
-from .config import load_calibrations, load_config, load_yaml, right_hand_transform
+from .config import load_calibrations, load_config, load_yaml, require_finite_matrix, right_hand_transform
 from .episode import EpisodeConfig, capture_home_pose, initialize_arms, move_arms, wait_for_stable_feedback
 from .ik import (
     RightArmIK,
@@ -29,7 +29,8 @@ LOG = logging.getLogger("humanego_client")
 
 
 def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
-                  T_urdf_ee_from_hand, T_optical_from_urdf_camera, camera_frame):
+                  T_urdf_ee_from_hand, T_optical_from_urdf_camera, camera_frame,
+                  *, T_control_from_hand=None):
     control = config["control"]
     robot_cfg = config["robot"]
     max_observation_age = float(config["server"]["max_observation_age_s"])
@@ -89,7 +90,9 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
             if action is not None:
                 action_index = runner.actions_popped
                 try:
-                    target_hand, grasp = safety.filter(action, T_base_from_hand)
+                    target_hand, grasp = safety.filter(
+                        action, T_base_from_hand, T_control_from_hand=T_control_from_hand,
+                    )
                 except Exception as exc:
                     if runner.trace is not None:
                         runner.trace_event("action_rejected", stage="safety", error=type(exc).__name__,
@@ -179,6 +182,13 @@ def run(config_path: str, control_mode: str | None = None, *, trace_dir=None):
 def _run(config, *, trace=None):
     robot_cfg = config["robot"]
     control = config["control"]
+    control_origin_offset = require_finite_matrix(
+        robot_cfg.get("control_origin_offset_m", [0.0, 0.0, 0.0]), (3,), "robot.control_origin_offset_m",
+    )
+    T_control_from_hand = None
+    if np.any(control_origin_offset):
+        T_control_from_hand = np.eye(4)
+        T_control_from_hand[:3, 3] = -control_origin_offset
     if trace is not None:
         server_cfg = config["server"]
         trace.emit(
@@ -188,6 +198,7 @@ def _run(config, *, trace=None):
             refill_s=float(server_cfg["refill_seconds"]), max_observation_age_s=float(server_cfg["max_observation_age_s"]),
             action_timeout_s=float(server_cfg["action_timeout_s"]), base_frame=robot_cfg["base_frame"],
             policy_pose_frame="left_rectified_optical", position_unit="m", joint_unit="rad",
+            control_origin_offset_m=control_origin_offset.tolist(),
             state_and_action_order=["x", "y", "z", "R00", "R01", "R10", "R11", "R20", "R21", "grasp"],
             motor_order=[f"{group}_motor{index}" for group, count in (("eyou", 3), ("damiao", 8), ("feetech", 10))
                          for index in range(1, count + 1)],
@@ -268,6 +279,7 @@ def _run(config, *, trace=None):
             stop_reason = _play_episode(
                 runner, safety, config, camera, bridge, ik, camera_fk,
                 T_urdf_ee_from_hand, T_optical_from_urdf_camera, hand_eye["urdf_camera_frame"],
+                T_control_from_hand=T_control_from_hand,
             )
             remote = runner.client
             remaining = runner.close(stop_reason)

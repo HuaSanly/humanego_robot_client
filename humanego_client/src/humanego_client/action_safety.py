@@ -17,7 +17,8 @@ class ActionSafety:
     def update_camera_transform(self, T_camera_from_base: np.ndarray):
         self.T_camera_from_base = validate_transform(T_camera_from_base, "T_camera_from_base")
 
-    def filter(self, action: np.ndarray, current_T_base_from_ee: np.ndarray):
+    def filter(self, action: np.ndarray, current_T_base_from_ee: np.ndarray, *,
+               T_control_from_hand: np.ndarray | None = None):
         if self.closed:
             raise RuntimeError("action safety is latched stopped")
         action = np.asarray(action, dtype=np.float64)
@@ -25,6 +26,9 @@ class ActionSafety:
             self.stop()
             raise ValueError("policy action must be finite with shape [10]")
         T_base_from_hand = hand_target_in_base(self.T_camera_from_base, action)
+        if T_control_from_hand is not None:
+            # The policy target is for the control TCP. Check the corresponding hand pose.
+            T_base_from_hand = T_base_from_hand @ T_control_from_hand
         self.validate_motion_target(T_base_from_hand, current_T_base_from_ee)
         grasp = float(action[9])
         if not 0 <= grasp <= 1:
