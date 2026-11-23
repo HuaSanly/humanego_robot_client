@@ -21,7 +21,7 @@ from .transforms import urdf_ee_target_from_hand, validate_transform
 
 STEPS = {"1": (0.005, 2.0), "2": (0.010, 5.0)}
 TRANSLATION_KEYS = {"w": (0, 1), "s": (0, -1), "a": (1, 1), "d": (1, -1), "r": (2, 1), "f": (2, -1)}
-ROTATION_KEYS = {"j": ("z", 1), "l": ("z", -1), "i": ("y", 1), "k": ("y", -1), "u": ("x", 1), "o": ("x", -1)}
+ROTATION_KEYS = {"j": ("z", 1), "l": ("z", -1), "i": ("x", 1), "k": ("x", -1), "u": ("y", 1), "o": ("y", -1)}
 
 
 def _ypr_deg(pose):
@@ -76,7 +76,7 @@ def _draw(window, frame, mode, step, measured, status, recording_status=None):
         _pose_text(measured) if measured is not None else "Waiting for robot feedback",
         "",
         "W/S X +/-   A/D Y +/-   R/F Z +/-",
-        "TCP axes: J/L yaw (Z) +/-   I/K pitch (Y) +/-   U/O roll (X) +/-",
+        "TCP axes: J/L yaw (Z) +/-   I/K pitch (X) +/-   U/O roll (Y) +/-",
         "1 fine   2 coarse   Enter save   Q quit",
     ]
     if recording_status is not None:
