@@ -41,7 +41,7 @@ Start the ROS adapter and exit the regular inference client. In an interactive t
 
     ./launch/humanego_client.sh --jog-home-pose --control-mode execute
 
-Use `W/S` for X, `A/D` for Y, and `R/F` for Z. Use `J/L` for yaw, `I/K` for pitch, and `U/O` for roll. The first key in each pair increases the corresponding value. Position uses the robot base frame with X forward, Y left, and Z up. Angles use ZYX order in degrees. Press `1` for 5 mm and 2° steps or `2` for 10 mm and 5° steps. Each motion key solves from fresh feedback and publishes the resulting joint target within the URDF bounds. The next key can be handled as soon as the ROS adapter acknowledges publication.
+Use `W/S` for X, `A/D` for Y, and `R/F` for Z in the robot base frame. X points forward, Y points left, and Z points up. Use `J/L` to rotate about the current TCP's Z axis (yaw), `I/K` about its Y axis (pitch), and `U/O` about its X axis (roll). The first key in each pair applies a positive increment. Rotation targets keep the current TCP origin fixed. The display and saved YPR use base-frame ZYX angles in degrees. Press `1` for 5 mm and 2° steps or `2` for 10 mm and 5° steps. Each motion key solves from fresh feedback and publishes the resulting joint target within the URDF bounds. The next key can be handled as soon as the ROS adapter acknowledges publication.
 
 Press Enter to save the settled pose to `home_pose.yaml` in the current directory. Each save replaces the previous export in that file. Copy its `initial_pose: null` and `home_joint_positions_rad` entries into the existing `episode` mapping in `config/client.yaml`, replacing the old entries. The XYZ and YPR comment is for reference. Press `Q` to exit before restarting the inference client.
 

@@ -21,7 +21,7 @@ from .transforms import urdf_ee_target_from_hand, validate_transform
 
 STEPS = {"1": (0.005, 2.0), "2": (0.010, 5.0)}
 TRANSLATION_KEYS = {"w": (0, 1), "s": (0, -1), "a": (1, 1), "d": (1, -1), "r": (2, 1), "f": (2, -1)}
-ROTATION_KEYS = {"j": (0, 1), "l": (0, -1), "i": (1, 1), "k": (1, -1), "u": (2, 1), "o": (2, -1)}
+ROTATION_KEYS = {"j": ("z", 1), "l": ("z", -1), "i": ("y", 1), "k": ("y", -1), "u": ("x", 1), "o": ("x", -1)}
 
 
 def _ypr_deg(pose):
@@ -42,10 +42,9 @@ def _jog_target(current, key, translation_m, rotation_deg):
         axis, direction = TRANSLATION_KEYS[key]
         target[axis, 3] += direction * translation_m
     else:
-        component, direction = ROTATION_KEYS[key]
-        angles = _ypr_deg(current)
-        angles[component] += direction * rotation_deg
-        target[:3, :3] = Rotation.from_euler("ZYX", angles, degrees=True).as_matrix()
+        axis, direction = ROTATION_KEYS[key]
+        local_rotation = Rotation.from_euler(axis, direction * rotation_deg, degrees=True).as_matrix()
+        target[:3, :3] = current[:3, :3] @ local_rotation
     return target
 
 
@@ -77,7 +76,7 @@ def _draw(window, frame, mode, step, measured, status, recording_status=None):
         _pose_text(measured) if measured is not None else "Waiting for robot feedback",
         "",
         "W/S X +/-   A/D Y +/-   R/F Z +/-",
-        "J/L yaw +/-   I/K pitch +/-   U/O roll +/-",
+        "TCP axes: J/L yaw (Z) +/-   I/K pitch (Y) +/-   U/O roll (X) +/-",
         "1 fine   2 coarse   Enter save   Q quit",
     ]
     if recording_status is not None:
