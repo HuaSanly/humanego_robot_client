@@ -30,13 +30,14 @@ LOG = logging.getLogger("humanego_client")
 
 def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                   T_urdf_ee_from_hand, T_optical_from_urdf_camera, camera_frame,
-                  *, T_control_from_hand=None):
+                  *, control_origin_offset=None):
     control = config["control"]
     robot_cfg = config["robot"]
     max_observation_age = float(config["server"]["max_observation_age_s"])
     period = 1.0 / float(control["action_hz"])
     next_tick = time.monotonic()
     last_feedback_at = None
+    control_origin_offset_base = None
     while not runner.timed_out():
         if runner.finished_draining():
             return "model_done"
@@ -61,6 +62,10 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
             camera.left_rectification_rotation, feedback_state["feedback"]["feetech"][9],
             float(robot_cfg["gripper_open_angle_rad"]),
         )
+        if control_origin_offset is not None and control_origin_offset_base is None:
+            # Fix the position correction in base coordinates before the first action.
+            control_origin_offset_base = T_base_from_hand[:3, :3] @ control_origin_offset
+            runner.trace_event("control_origin_offset", offset_base_m=control_origin_offset_base.tolist())
         if runner.trace is not None and feedback_state["captured_at"] != last_feedback_at:
             last_feedback_at = feedback_state["captured_at"]
             runner.trace_event(
@@ -91,7 +96,7 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                 action_index = runner.actions_popped
                 try:
                     target_hand, grasp = safety.filter(
-                        action, T_base_from_hand, T_control_from_hand=T_control_from_hand,
+                        action, T_base_from_hand, control_origin_offset_base=control_origin_offset_base,
                     )
                 except Exception as exc:
                     if runner.trace is not None:
@@ -185,10 +190,6 @@ def _run(config, *, trace=None):
     control_origin_offset = require_finite_matrix(
         robot_cfg.get("control_origin_offset_m", [0.0, 0.0, 0.0]), (3,), "robot.control_origin_offset_m",
     )
-    T_control_from_hand = None
-    if np.any(control_origin_offset):
-        T_control_from_hand = np.eye(4)
-        T_control_from_hand[:3, 3] = -control_origin_offset
     if trace is not None:
         server_cfg = config["server"]
         trace.emit(
@@ -279,7 +280,7 @@ def _run(config, *, trace=None):
             stop_reason = _play_episode(
                 runner, safety, config, camera, bridge, ik, camera_fk,
                 T_urdf_ee_from_hand, T_optical_from_urdf_camera, hand_eye["urdf_camera_frame"],
-                T_control_from_hand=T_control_from_hand,
+                control_origin_offset=control_origin_offset if np.any(control_origin_offset) else None,
             )
             remote = runner.client
             remaining = runner.close(stop_reason)
