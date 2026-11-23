@@ -31,7 +31,7 @@ LOG = logging.getLogger("humanego_client")
 
 def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                   T_urdf_ee_from_hand, T_optical_from_urdf_camera, camera_frame,
-                  *, target_offset_camera=None, gripper_close_delay_s=0.0):
+                  *, target_offset_base=None, gripper_close_delay_s=0.0):
     control = config["control"]
     robot_cfg = config["robot"]
     max_observation_age = float(config["server"]["max_observation_age_s"])
@@ -94,7 +94,7 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                 action_index = runner.actions_popped
                 try:
                     target_hand, grasp = safety.filter(
-                        action, T_base_from_hand, target_offset_camera=target_offset_camera,
+                        action, T_base_from_hand, target_offset_base=target_offset_base,
                     )
                 except Exception as exc:
                     if runner.trace is not None:
@@ -197,8 +197,8 @@ def _run(config, *, trace=None):
     gripper_close_delay_s = float(control.get("gripper_close_delay_s", 0.0))
     if not math.isfinite(gripper_close_delay_s) or gripper_close_delay_s < 0:
         raise ValueError("control.gripper_close_delay_s must be finite and non-negative")
-    target_offset_camera = require_finite_matrix(
-        robot_cfg.get("control_origin_offset_m", [0.0, 0.0, 0.0]), (3,), "robot.control_origin_offset_m",
+    target_offset_base = require_finite_matrix(
+        robot_cfg.get("control_offset_baselink_m", [0.0, 0.0, 0.0]), (3,), "robot.control_offset_baselink_m",
     )
     if trace is not None:
         server_cfg = config["server"]
@@ -209,8 +209,7 @@ def _run(config, *, trace=None):
             refill_s=float(server_cfg["refill_seconds"]), max_observation_age_s=float(server_cfg["max_observation_age_s"]),
             action_timeout_s=float(server_cfg["action_timeout_s"]), base_frame=robot_cfg["base_frame"],
             policy_pose_frame="left_rectified_optical", position_unit="m", joint_unit="rad",
-            control_origin_offset_m=target_offset_camera.tolist(),
-            control_origin_offset_frame="left_rectified_optical", gripper_close_delay_s=gripper_close_delay_s,
+            control_offset_baselink_m=target_offset_base.tolist(), gripper_close_delay_s=gripper_close_delay_s,
             state_and_action_order=["x", "y", "z", "R00", "R01", "R10", "R11", "R20", "R21", "grasp"],
             motor_order=[f"{group}_motor{index}" for group, count in (("eyou", 3), ("damiao", 8), ("feetech", 10))
                          for index in range(1, count + 1)],
@@ -291,7 +290,7 @@ def _run(config, *, trace=None):
             stop_reason = _play_episode(
                 runner, safety, config, camera, bridge, ik, camera_fk,
                 T_urdf_ee_from_hand, T_optical_from_urdf_camera, hand_eye["urdf_camera_frame"],
-                target_offset_camera=target_offset_camera if np.any(target_offset_camera) else None,
+                target_offset_base=target_offset_base if np.any(target_offset_base) else None,
                 gripper_close_delay_s=gripper_close_delay_s,
             )
             remote = runner.client
