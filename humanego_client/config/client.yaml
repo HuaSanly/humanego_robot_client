@@ -40,7 +40,7 @@ robot:
     - [-0.0000036730, 0.0112127650, 0.9999371350, 0.0]
     - [0.0, 0.0, 0.0, 1.0]
   origin_offset_m: [0.0, 0.0, 0.02]  # 原点偏移 [X, Y, Z]，沿右夹爪局部轴，单位米
-  control_origin_offset_m: [0.0, 0.0, 0.0]  # 控制原点偏移 [X, Y, Z]，沿起始 TCP 局部轴，单位米
+  control_origin_offset_m: [0.0, 0.0, 0.0]  # 模型目标位置补偿 [X, Y, Z]，左相机校正光学坐标系，直接相加，单位米
   left_ee_frame: LinearclampinggripperJZ02_Link
   # Left hand axes follow the left rail and fingers. +Z points toward the
   # wrist camera side. The origin is 15 mm back from the nominal tips.

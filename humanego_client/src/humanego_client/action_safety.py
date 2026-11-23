@@ -18,16 +18,17 @@ class ActionSafety:
         self.T_camera_from_base = validate_transform(T_camera_from_base, "T_camera_from_base")
 
     def filter(self, action: np.ndarray, current_T_base_from_ee: np.ndarray, *,
-               control_origin_offset_base: np.ndarray | None = None):
+               target_offset_camera: np.ndarray | None = None):
         if self.closed:
             raise RuntimeError("action safety is latched stopped")
         action = np.asarray(action, dtype=np.float64)
         if action.shape != (10,) or not np.isfinite(action).all():
             self.stop()
             raise ValueError("policy action must be finite with shape [10]")
+        if target_offset_camera is not None:
+            action = action.copy()
+            action[:3] += target_offset_camera
         T_base_from_hand = hand_target_in_base(self.T_camera_from_base, action)
-        if control_origin_offset_base is not None:
-            T_base_from_hand[:3, 3] -= control_origin_offset_base
         self.validate_motion_target(T_base_from_hand, current_T_base_from_ee)
         grasp = float(action[9])
         if not 0 <= grasp <= 1:
