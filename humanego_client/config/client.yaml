@@ -32,12 +32,12 @@ robot:
   right_ee_frame: LinearclampinggripperJZ01_Link
   # With the wrist camera up and fingertips forward, +X runs left to right
   # along the rail (JawBlock02 to JawBlock01), +Y runs from finger roots to tips,
-  # and +Z = +X cross +Y points up. The origin is 55 mm back along -Y from
-  # the nominal closed-fingertip midpoint.
+  # and +Z = +X cross +Y points up. From the nominal closed-fingertip midpoint,
+  # the origin is 15 mm back along -Y and 20 mm down along -Z.
   T_urdf_ee_from_hand:
-    - [0.0193868266, 0.9997492054, -0.0112105865, 0.0620151077]
-    - [-0.9998120578, 0.0193855666, -0.0002210520, 0.0010128188]
-    - [-0.0000036730, 0.0112127650, 0.9999371350, -0.0006167021]
+    - [0.0193868266, 0.9997492054, -0.0112105865, 0.1022292876]
+    - [-0.9998120578, 0.0193855666, -0.0002210520, 0.0017926625]
+    - [-0.0000036730, 0.0112127650, 0.9999371350, -0.0201669342]
     - [0.0, 0.0, 0.0, 1.0]
   left_ee_frame: LinearclampinggripperJZ02_Link
   # Left hand axes follow the left rail and fingers. +Z points toward the
