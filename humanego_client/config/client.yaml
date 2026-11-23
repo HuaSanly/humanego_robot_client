@@ -67,13 +67,14 @@ episode:
   done_threshold: 0.99
   timeout_s: 120.0
   repeat_delay_s: null  # Set to e.g. 5.0 to repeat after a pause.
-  initial_pose:
-    # Base-frame descent measured from the TCP after the orientation move.
-    tcp_drop_m: 0.10
-    # Fixed right-hand orientation in base coordinates: X forward, Y left, Z up.
-    right_hand_rotation_in_base:
-      - [1.0, 0.0, 0.0]
-      - [0.0, 1.0, 0.0]
-      - [0.0, 0.0, 1.0]
+  initial_pose: null
+  home_joint_positions_rad:
+    ArmR02_Joint: 0.15888500213623047
+    ArmR03_Joint: -0.2637901306152344
+    ArmR04_Joint: -0.5346384048461914
+    ArmR05_Joint: 0.4110393524169922
+    ArmR06_Joint: -0.030679615234375
+    ArmR07_Joint: -0.4509903439453125
+    ArmR08_Joint: -0.8206797075195312
   reset_timeout_s: 15.0
   reset_tolerance_rad: 0.10
