@@ -35,6 +35,8 @@ For configurations using a saved right-arm home, omit `initial_pose` and set `ho
 
 Keep `repeat_delay_s: null` to exit after reset, or set a delay in seconds to repeat. The server clears episode state before the next observation. The operator can use the delay to prepare the scene for the next round.
 
+Set `control.gripper_close_delay_s` to hold the right gripper open after the first debounced policy close request of each episode. Arm targets continue during the delay. Once the delay expires, the next valid action requesting closure sends the close command. An open request cancels a pending close and a later close request starts the timer again. Subsequent closures after the first close command are immediate. The default `0.0` disables the delay.
+
 ### Jog and save the right-arm home
 
 Start the ROS adapter and exit the regular inference client. In an interactive terminal, run

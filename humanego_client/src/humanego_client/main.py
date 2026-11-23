@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 
 import numpy as np
@@ -30,7 +31,7 @@ LOG = logging.getLogger("humanego_client")
 
 def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                   T_urdf_ee_from_hand, T_optical_from_urdf_camera, camera_frame,
-                  *, control_origin_offset=None):
+                  *, control_origin_offset=None, gripper_close_delay_s=0.0):
     control = config["control"]
     robot_cfg = config["robot"]
     max_observation_age = float(config["server"]["max_observation_age_s"])
@@ -38,6 +39,8 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
     next_tick = time.monotonic()
     last_feedback_at = None
     control_origin_offset_base = None
+    gripper_close_at = None
+    first_gripper_close_sent = False
     while not runner.timed_out():
         if runner.finished_draining():
             return "model_done"
@@ -105,7 +108,7 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                     LOG.exception("action safety rejected action=%d", action_index)
                     raise
                 LOG.debug(
-                    "action accepted index=%d grasp=%.3f",
+                    "action accepted index=%d requested_grasp=%.3f",
                     action_index,
                     grasp,
                 )
@@ -120,6 +123,14 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                         action_index,
                     )
                     stage = "motor_command"
+                    if gripper_close_delay_s > 0 and not first_gripper_close_sent:
+                        if grasp == 0.0:
+                            gripper_close_at = None
+                        else:
+                            command_at = time.monotonic()
+                            if gripper_close_at is None:
+                                gripper_close_at = command_at + gripper_close_delay_s
+                            grasp = float(command_at >= gripper_close_at)
                     command = motor_command_from_feedback(feedback_state["feedback"], joint_targets, grasp,
                                                           float(robot_cfg["gripper_open_angle_rad"]))
                 except Exception as exc:
@@ -153,6 +164,7 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                         len(command),
                     )
                     raise
+                first_gripper_close_sent = first_gripper_close_sent or grasp == 1.0
                 runner.command_acknowledged()
                 LOG.debug(
                     "command acknowledged action=%d mode=%s motor_count=%d controlled_joints=%d",
@@ -187,6 +199,9 @@ def run(config_path: str, control_mode: str | None = None, *, trace_dir=None):
 def _run(config, *, trace=None):
     robot_cfg = config["robot"]
     control = config["control"]
+    gripper_close_delay_s = float(control.get("gripper_close_delay_s", 0.0))
+    if not math.isfinite(gripper_close_delay_s) or gripper_close_delay_s < 0:
+        raise ValueError("control.gripper_close_delay_s must be finite and non-negative")
     control_origin_offset = require_finite_matrix(
         robot_cfg.get("control_origin_offset_m", [0.0, 0.0, 0.0]), (3,), "robot.control_origin_offset_m",
     )
@@ -199,7 +214,7 @@ def _run(config, *, trace=None):
             refill_s=float(server_cfg["refill_seconds"]), max_observation_age_s=float(server_cfg["max_observation_age_s"]),
             action_timeout_s=float(server_cfg["action_timeout_s"]), base_frame=robot_cfg["base_frame"],
             policy_pose_frame="left_rectified_optical", position_unit="m", joint_unit="rad",
-            control_origin_offset_m=control_origin_offset.tolist(),
+            control_origin_offset_m=control_origin_offset.tolist(), gripper_close_delay_s=gripper_close_delay_s,
             state_and_action_order=["x", "y", "z", "R00", "R01", "R10", "R11", "R20", "R21", "grasp"],
             motor_order=[f"{group}_motor{index}" for group, count in (("eyou", 3), ("damiao", 8), ("feetech", 10))
                          for index in range(1, count + 1)],
@@ -281,6 +296,7 @@ def _run(config, *, trace=None):
                 runner, safety, config, camera, bridge, ik, camera_fk,
                 T_urdf_ee_from_hand, T_optical_from_urdf_camera, hand_eye["urdf_camera_frame"],
                 control_origin_offset=control_origin_offset if np.any(control_origin_offset) else None,
+                gripper_close_delay_s=gripper_close_delay_s,
             )
             remote = runner.client
             remaining = runner.close(stop_reason)

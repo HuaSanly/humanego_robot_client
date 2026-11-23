@@ -63,6 +63,7 @@ control:
   grasp_close_threshold: 0.65
   grasp_open_threshold: 0.45
   grasp_debounce_steps: 3
+  gripper_close_delay_s: 0.0  # Delay the first debounced close request in each episode.
 
 episode:
   enabled: true
