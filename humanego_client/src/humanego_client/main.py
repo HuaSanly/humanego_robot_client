@@ -9,7 +9,7 @@ import numpy as np
 import yaml
 
 from .action_safety import ActionSafety, MotionLimitError
-from .camera import USBStereoCamera
+from .camera import BufferedStereoCamera
 from .cli import apply_control_mode, parse_args
 from .config import load_calibrations, load_config, load_yaml, require_finite_matrix, right_hand_transform
 from .episode import EpisodeConfig, capture_home_pose, initialize_arms, move_arms, wait_for_stable_feedback
@@ -83,33 +83,63 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                   *, target_offset_base=None, gripper_close_delay_s=0.0):
     control = config["control"]
     robot_cfg = config["robot"]
+    max_state_age = float(config["ipc"]["max_state_age_s"])
     max_observation_age = float(config["server"]["max_observation_age_s"])
     period = 1.0 / float(control["action_hz"])
     next_tick = time.monotonic()
+    last_observation_frame_at = -math.inf
     last_feedback_at = None
     last_action_at = None
     previous_joints = None
     last_grasp = 0.0
     gripper_close_at = None
     first_gripper_close_sent = False
+
+    def sample_observation():
+        nonlocal last_observation_frame_at
+        frame = camera.latest()
+        if frame is None or frame["captured_at"] <= last_observation_frame_at:
+            return None
+        camera_at = frame["captured_at"]
+        feedback_at = feedback_state["captured_at"]
+        captured_at = min(camera_at, feedback_at)
+        selected_at = time.monotonic()
+        last_observation_frame_at = camera_at
+        if selected_at - captured_at > max_observation_age:
+            runner.trace_event(
+                "observation_dropped", reason="stale_camera_or_robot_state",
+                camera_at_s=camera_at, captured_at_s=captured_at,
+            )
+            return None
+        return {
+            "observation.images.head_left": frame["left"],
+            "observation.images.head_right": frame["right"],
+            "observation.state": state_vec,
+        }, captured_at, {
+            "camera_captured_at_s": camera_at,
+            "camera_frame_age_s": selected_at - camera_at,
+            "camera_capture_s": frame["capture_s"],
+            "camera_processing_s": frame["processing_s"],
+            "feedback_captured_at_s": feedback_at,
+        }
+
     while not runner.timed_out():
         if runner.finished_draining():
             return "model_done"
-        camera_started_at = time.monotonic()
-        frame = camera.read()
-        camera_ready_at = time.monotonic()
+        feedback_started_at = time.monotonic()
+        if feedback_started_at < next_tick:
+            time.sleep(next_tick - feedback_started_at)
+            continue
+        next_tick += period
+        if feedback_started_at - next_tick > period:
+            next_tick = feedback_started_at + period
         try:
-            feedback_state = bridge.get_state(float(config["ipc"]["max_state_age_s"]))
+            feedback_state = bridge.get_state(max_state_age)
         except FeedbackUnavailable as exc:
-            runner.trace_event("observation_dropped", reason="feedback_unavailable", camera_at_s=frame["captured_at"])
+            runner.trace_event("observation_dropped", reason="feedback_unavailable")
             LOG.debug("OBS_DROPPED reason=%s", exc)
             continue
         feedback_ready_at = time.monotonic()
-        captured_at = min(frame["captured_at"], feedback_state["captured_at"])
-        if time.monotonic() - captured_at > max_observation_age:
-            runner.trace_event("observation_dropped", reason="stale_camera_or_robot_state", captured_at_s=captured_at)
-            LOG.debug("OBS_DROPPED reason=stale_camera_or_robot_state")
-            continue
         joint_values = joint_feedback_map(feedback_state["feedback"])
         # Head feedback is used only to locate the moving camera for the
         # current observation. Head joints are never action targets.
@@ -137,133 +167,121 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                 camera_frame,
                 np.round(T_base_from_camera_link[:3, 3], 4).tolist(),
             )
-        features = {
-            "observation.images.head_left": frame["left"],
-            "observation.images.head_right": frame["right"],
-            "observation.state": state_vec,
-        }
         inference_poll_at = time.monotonic()
-        runner.request_if_needed(features, captured_at)
+        runner.request_if_needed(sample_observation)
         if runner.timed_out():
             break
         now = time.monotonic()
-        if now >= next_tick:
-            next_tick += period
-            if now - next_tick > period:
-                next_tick = now + period
-            action = runner.pop_action()
-            if action is not None:
-                action_index = runner.actions_popped
-                try:
-                    target_hand, raw_grasp = safety.prepare_action(
-                        action, T_base_from_hand, target_offset_base=target_offset_base,
-                    )
-                except Exception as exc:
-                    if runner.trace is not None:
-                        runner.trace_event("action_rejected", stage="safety", error=type(exc).__name__,
-                                           **runner.last_action_trace)
-                    LOG.exception("action safety rejected action=%d", action_index)
-                    raise
-                LOG.debug(
-                    "action prepared index=%d requested_grasp=%.3f",
-                    action_index,
-                    raw_grasp,
+        action = runner.pop_action()
+        if action is not None:
+            action_index = runner.actions_popped
+            try:
+                target_hand, raw_grasp = safety.prepare_action(
+                    action, T_base_from_hand, target_offset_base=target_offset_base,
                 )
-                stage = "ik"
-                try:
-                    ik_started_at = time.monotonic()
-                    solution = _solve_policy_tcp(
-                        runner, safety, ik, target_hand, T_urdf_ee_from_hand, T_base_from_hand,
-                        joint_values, float(control["max_joint_delta_rad"]), previous_joints,
+            except Exception as exc:
+                if runner.trace is not None:
+                    runner.trace_event("action_rejected", stage="safety", error=type(exc).__name__,
+                                       **runner.last_action_trace)
+                LOG.exception("action safety rejected action=%d", action_index)
+                raise
+            LOG.debug(
+                "action prepared index=%d requested_grasp=%.3f",
+                action_index,
+                raw_grasp,
+            )
+            stage = "ik"
+            try:
+                ik_started_at = time.monotonic()
+                solution = _solve_policy_tcp(
+                    runner, safety, ik, target_hand, T_urdf_ee_from_hand, T_base_from_hand,
+                    joint_values, float(control["max_joint_delta_rad"]), previous_joints,
+                )
+                ik_ready_at = time.monotonic()
+                if solution is None:
+                    if not last_grasp:
+                        safety.reset_grasp_debounce()
+                    gripper_close_at = None
+                    runner.log_queue_summary()
+                    continue
+                stage = "motor_command"
+                grasp, deferred = safety.debounce_grasp(
+                    raw_grasp, allow_close=bool(last_grasp) or (
+                        solution.rotation_error_rad <= IK_ROTATION_RESIDUAL_TOLERANCE_RAD
+                    ),
+                )
+                debounced_grasp = grasp
+                if deferred:
+                    runner.trace_event(
+                        "grasp_deferred", reason="tcp_rotation_residual",
+                        requested_grasp=raw_grasp, rotation_error_rad=solution.rotation_error_rad,
+                        rotation_tolerance_rad=IK_ROTATION_RESIDUAL_TOLERANCE_RAD,
+                        **(runner.last_action_trace or {"action_index": action_index}),
                     )
-                    ik_ready_at = time.monotonic()
-                    if solution is None:
-                        if not last_grasp:
-                            safety.reset_grasp_debounce()
-                        gripper_close_at = None
-                        runner.log_queue_summary()
-                        continue
-                    stage = "motor_command"
-                    grasp, deferred = safety.debounce_grasp(
-                        raw_grasp, allow_close=bool(last_grasp) or (
-                            solution.rotation_error_rad <= IK_ROTATION_RESIDUAL_TOLERANCE_RAD
-                        ),
-                    )
-                    debounced_grasp = grasp
-                    if deferred:
-                        runner.trace_event(
-                            "grasp_deferred", reason="tcp_rotation_residual",
-                            requested_grasp=raw_grasp, rotation_error_rad=solution.rotation_error_rad,
-                            rotation_tolerance_rad=IK_ROTATION_RESIDUAL_TOLERANCE_RAD,
-                            **(runner.last_action_trace or {"action_index": action_index}),
-                        )
-                        LOG.debug("GRASP_DEFERRED action=%d tcp_rotation_error_rad=%.4f",
-                                  action_index, solution.rotation_error_rad)
-                    if grasp and not last_grasp and gripper_close_delay_s > 0 and not first_gripper_close_sent:
-                        command_at = time.monotonic()
-                        if gripper_close_at is None:
-                            gripper_close_at = command_at + gripper_close_delay_s
-                        grasp = float(command_at >= gripper_close_at)
-                    else:
-                        gripper_close_at = None
-                    command = motor_command_from_feedback(feedback_state["feedback"], solution.joints, grasp,
-                                                          float(robot_cfg["gripper_open_angle_rad"]))
-                except Exception as exc:
-                    if runner.trace is not None:
-                        runner.trace_event("action_rejected", stage=stage, error=type(exc).__name__,
-                                           **runner.last_action_trace)
-                    raise
-                if runner.timed_out():
-                    runner.actions_abandoned += 1
-                    if runner.trace is not None:
-                        runner.trace_event("action_rejected", stage="dispatch", reason="episode_timeout",
-                                           **runner.last_action_trace)
-                    break
-                try:
-                    if runner.trace is None:
-                        bridge.send_command(command, control["mode"])
-                    else:
-                        bridge.send_command(
-                            command, control["mode"], action_context={
-                                **runner.last_action_trace, "control_tick_at_s": now,
-                                "camera_captured_at_s": frame["captured_at"],
-                                "feedback_captured_at_s": feedback_state["captured_at"],
-                                "previous_action_at_s": last_action_at,
-                                "T_base_from_target_hand": target_hand.tolist(), "target_grasp": float(grasp),
-                                "debounced_grasp": float(debounced_grasp),
-                                "timing_s": {
-                                    "camera_read": camera_ready_at - camera_started_at,
-                                    "feedback_rpc": feedback_ready_at - camera_ready_at,
-                                    "kinematics": kinematics_ready_at - feedback_ready_at,
-                                    "inference_poll": now - inference_poll_at,
-                                    "ik": ik_ready_at - ik_started_at,
-                                },
+                    LOG.debug("GRASP_DEFERRED action=%d tcp_rotation_error_rad=%.4f",
+                              action_index, solution.rotation_error_rad)
+                if grasp and not last_grasp and gripper_close_delay_s > 0 and not first_gripper_close_sent:
+                    command_at = time.monotonic()
+                    if gripper_close_at is None:
+                        gripper_close_at = command_at + gripper_close_delay_s
+                    grasp = float(command_at >= gripper_close_at)
+                else:
+                    gripper_close_at = None
+                command = motor_command_from_feedback(feedback_state["feedback"], solution.joints, grasp,
+                                                      float(robot_cfg["gripper_open_angle_rad"]))
+            except Exception as exc:
+                if runner.trace is not None:
+                    runner.trace_event("action_rejected", stage=stage, error=type(exc).__name__,
+                                       **runner.last_action_trace)
+                raise
+            if runner.timed_out():
+                runner.actions_abandoned += 1
+                if runner.trace is not None:
+                    runner.trace_event("action_rejected", stage="dispatch", reason="episode_timeout",
+                                       **runner.last_action_trace)
+                break
+            try:
+                if runner.trace is None:
+                    bridge.send_command(command, control["mode"])
+                else:
+                    bridge.send_command(
+                        command, control["mode"], action_context={
+                            **runner.last_action_trace, "control_tick_at_s": now,
+                            "feedback_captured_at_s": feedback_state["captured_at"],
+                            "previous_action_at_s": last_action_at,
+                            "T_base_from_target_hand": target_hand.tolist(), "target_grasp": float(grasp),
+                            "debounced_grasp": float(debounced_grasp),
+                            "timing_s": {
+                                "feedback_rpc": feedback_ready_at - feedback_started_at,
+                                "kinematics": kinematics_ready_at - feedback_ready_at,
+                                "inference_poll": now - inference_poll_at,
+                                "ik": ik_ready_at - ik_started_at,
                             },
-                        )
-                except Exception as exc:
-                    LOG.exception(
-                        "COMMAND_FAILED action=%d mode=%s ack=%s motor_count=%d",
-                        action_index,
-                        control["mode"],
-                        "unknown" if isinstance(exc, TimeoutError) else "failed",
-                        len(command),
+                        },
                     )
-                    raise
-                if not last_grasp and grasp:
-                    first_gripper_close_sent = True
-                last_grasp = grasp
-                previous_joints = solution.joints
-                last_action_at = now
-                runner.command_acknowledged()
-                LOG.debug(
-                    "command acknowledged action=%d mode=%s motor_count=%d controlled_joints=%d",
+            except Exception as exc:
+                LOG.exception(
+                    "COMMAND_FAILED action=%d mode=%s ack=%s motor_count=%d",
                     action_index,
                     control["mode"],
+                    "unknown" if isinstance(exc, TimeoutError) else "failed",
                     len(command),
-                    len(solution.joints),
                 )
+                raise
+            if not last_grasp and grasp:
+                first_gripper_close_sent = True
+            last_grasp = grasp
+            previous_joints = solution.joints
+            last_action_at = now
+            runner.command_acknowledged()
+            LOG.debug(
+                "command acknowledged action=%d mode=%s motor_count=%d controlled_joints=%d",
+                action_index,
+                control["mode"],
+                len(command),
+                len(solution.joints),
+            )
         runner.log_queue_summary()
-        time.sleep(max(0.0, min(0.005, next_tick - time.monotonic())))
     return "timeout"
 
 
@@ -373,9 +391,9 @@ def _run(config, *, trace=None):
                 trace.emit("phase_end", status="complete", **bridge.trace_context)
         # Open the stream after the startup move so the first observation cannot
         # pick up queued images captured before the arms settled.
-        camera = USBStereoCamera(camera_cfg, stereo)
         round_index = 1
         while True:
+            camera = BufferedStereoCamera(camera_cfg, stereo)
             if trace is not None:
                 bridge.trace_context = {"episode_id": round_index, "phase": "policy"}
             runner = RemoteChunkRunner(remote, config["server"], config["server"]["task"], control["mode"],
@@ -391,7 +409,13 @@ def _run(config, *, trace=None):
             )
             remote = runner.client
             remaining = runner.close(stop_reason)
-            camera.close()
+            camera_shutdown_error = None
+            try:
+                camera.close()
+            except TimeoutError as exc:
+                camera_shutdown_error = exc
+            else:
+                camera = None
             LOG.info(
                 "EPISODE_END round=%d reason=%s done_prob=%s expired=%d discarded=%d",
                 round_index, stop_reason, runner.done_probability, runner.actions_expired,
@@ -418,6 +442,8 @@ def _run(config, *, trace=None):
                     raise
                 LOG.info("RESET_COMPLETE round=%d", round_index)
                 runner.trace_event("phase_end", phase="reset", status="complete")
+            if camera_shutdown_error is not None:
+                raise camera_shutdown_error
             if episode.repeat_delay_s is None:
                 break
             LOG.info("EPISODE_WAIT round=%d delay_s=%.2f", round_index, episode.repeat_delay_s)
@@ -427,7 +453,6 @@ def _run(config, *, trace=None):
             if trace is not None:
                 trace.emit("session_reset", episode_id=round_index + 1, session_id=remote.session_id,
                            generation=remote.generation)
-            camera = USBStereoCamera(camera_cfg, stereo)
             round_index += 1
     except KeyboardInterrupt:
         stop_reason = "interrupt"
@@ -451,7 +476,10 @@ def _run(config, *, trace=None):
                 LOG.exception("error closing remote session")
         bridge.close()
         if camera is not None:
-            camera.close()
+            try:
+                camera.close()
+            except TimeoutError:
+                LOG.warning("Stereo camera did not finish shutting down", exc_info=True)
 
 
 def main():

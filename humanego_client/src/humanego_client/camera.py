@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from collections import deque
+import math
+from threading import Event, Lock, Thread
 import time
 
 import cv2
@@ -48,6 +51,7 @@ class USBStereoCamera:
             raise RuntimeError(f"unable to open USB camera {config['device']}")
 
     def read(self) -> dict:
+        read_started_at = time.monotonic()
         ok, frame = self.capture.read()
         captured_at = time.monotonic()
         if not ok or frame is None:
@@ -67,12 +71,75 @@ class USBStereoCamera:
         right_bgr = cv2.resize(right_bgr, resize_size, interpolation=cv2.INTER_AREA)
         left = cv2.remap(left_bgr, *self.left_map, interpolation=cv2.INTER_LINEAR)
         right = cv2.remap(right_bgr, *self.right_map, interpolation=cv2.INTER_LINEAR)
+        left = cv2.cvtColor(left, cv2.COLOR_BGR2RGB)
+        right = cv2.cvtColor(right, cv2.COLOR_BGR2RGB)
         return {
-            "left": cv2.cvtColor(left, cv2.COLOR_BGR2RGB),
-            "right": cv2.cvtColor(right, cv2.COLOR_BGR2RGB),
+            "left": left,
+            "right": right,
             "captured_at": captured_at,
+            "capture_s": captured_at - read_started_at,
+            "processing_s": time.monotonic() - captured_at,
         }
 
     def close(self) -> None:
         if self.capture is not None:
             self.capture.release()
+
+
+class BufferedStereoCamera:
+    """Capture rectified stereo pairs independently of the policy control loop."""
+
+    def __init__(self, config: dict, calibration: dict):
+        self._open_timeout_s = float(config.get("open_timeout_s", 5.0))
+        self._frame_timeout_s = float(config.get("frame_timeout_s", 1.0))
+        for name, timeout in (("open_timeout_s", self._open_timeout_s), ("frame_timeout_s", self._frame_timeout_s)):
+            if not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError(f"camera {name} must be finite and positive")
+        self._frames = deque(maxlen=3)
+        self._lock = Lock()
+        self._stop = Event()
+        self._failure: Exception | None = None
+        self._camera = USBStereoCamera(config, calibration)
+        self.left_rectification_rotation = self._camera.left_rectification_rotation
+        self._worker = Thread(target=self._capture_loop, name="stereo-capture", daemon=True)
+        self._started_at = time.monotonic()
+        self._last_frame_ready_at = None
+        try:
+            self._worker.start()
+        except Exception:
+            self._camera.close()
+            raise
+
+    def _capture_loop(self):
+        try:
+            try:
+                while not self._stop.is_set():
+                    frame = self._camera.read()
+                    with self._lock:
+                        self._frames.append(frame)
+                        self._last_frame_ready_at = time.monotonic()
+            finally:
+                # A VideoCapture must be released only after its current read returns.
+                self._camera.close()
+        except Exception as exc:
+            with self._lock:
+                self._failure = exc
+
+    def latest(self) -> dict | None:
+        with self._lock:
+            if self._failure is not None:
+                raise RuntimeError("background stereo camera capture failed") from self._failure
+            now = time.monotonic()
+            if self._last_frame_ready_at is None:
+                if now - self._started_at > self._open_timeout_s:
+                    raise TimeoutError("background stereo camera did not deliver its first frame")
+                return None
+            if now - self._last_frame_ready_at > self._frame_timeout_s:
+                raise TimeoutError("background stereo camera stopped delivering frames")
+            return self._frames[-1]
+
+    def close(self):
+        self._stop.set()
+        self._worker.join(timeout=self._frame_timeout_s)
+        if self._worker.is_alive():
+            raise TimeoutError("background stereo camera did not stop before frame_timeout_s")

@@ -285,7 +285,8 @@ class RemoteChunkRunner:
         self.retrying_timeout = False
         self.retry_at = time.monotonic() + self.action_interval
 
-    def request_if_needed(self, features: dict, captured_at: float):
+    def request_if_needed(self, sample_observation):
+        """Poll inference and sample only when the queue needs another request."""
         self._log_observation_sent()
         if self.closed or self.draining or self.timed_out():
             return
@@ -300,6 +301,11 @@ class RemoteChunkRunner:
             and not self.timed_out()
             and self.runtime.should_request()
         ):
+            observation = sample_observation()
+            if observation is None:
+                self._raise_runtime_failure()
+                return
+            features, captured_at, frame_context = observation
             snapshot = ObservationSnapshot(features, captured_at, self.task, observation_id=uuid.uuid4().hex)
             snapshot = self.runtime.anchor_observation(snapshot)
             self.request = self.runtime.begin(snapshot)
@@ -315,6 +321,7 @@ class RemoteChunkRunner:
                         configured_refill_s=float(self.config["refill_seconds"]),
                         effective_refill_s=self.runtime.effective_refill,
                         observation_cursor=snapshot.action_cursor, queue_cursor=self.request.continuation.cursor,
+                        **frame_context,
                     )
                     receive_callback["on_chunk_received"] = self._trace_chunk_received
                 LOG.debug(
