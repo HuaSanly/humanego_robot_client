@@ -77,3 +77,22 @@ def urdf_ee_target_from_hand(T_base_from_hand: np.ndarray, T_urdf_ee_from_hand: 
     return validate_transform(T_base_from_hand) @ np.linalg.inv(
         validate_transform(T_urdf_ee_from_hand, "T_urdf_ee_from_hand")
     )
+
+
+def rotation_distance_rad(first: np.ndarray, second: np.ndarray) -> float:
+    relative = first[:3, :3].T @ second[:3, :3]
+    return float(np.arccos(np.clip((np.trace(relative) - 1.0) / 2.0, -1.0, 1.0)))
+
+
+def blend_tcp_targets(previous: np.ndarray, incoming: np.ndarray, weight: float) -> np.ndarray:
+    """Blend position and follow the shortest spherical rotation in the base frame."""
+    if weight == 0.0:
+        return previous
+    from scipy.spatial.transform import Rotation
+
+    result = np.eye(4)
+    result[:3, 3] = (1.0 - weight) * previous[:3, 3] + weight * incoming[:3, 3]
+    old_rotation = previous[:3, :3]
+    relative = Rotation.from_matrix(old_rotation.T @ incoming[:3, :3])
+    result[:3, :3] = old_rotation @ Rotation.from_rotvec(weight * relative.as_rotvec()).as_matrix()
+    return result

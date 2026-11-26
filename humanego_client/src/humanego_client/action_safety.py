@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .transforms import hand_target_in_base, validate_transform
+from .transforms import hand_target_in_base, rotation_distance_rad, validate_transform
 
 
 class MotionLimitError(ValueError):
@@ -20,20 +20,22 @@ class ActionSafety:
         self.T_camera_from_base = validate_transform(T_camera_from_base, "T_camera_from_base")
 
     def prepare_action(self, action: np.ndarray, current_hand: np.ndarray, *,
-                       target_offset_base: np.ndarray | None = None):
+                       target_offset_base: np.ndarray | None = None, latch: bool = True):
         if self.closed:
             raise RuntimeError("action safety is latched stopped")
         action = np.asarray(action, dtype=np.float64)
         if action.shape != (10,) or not np.isfinite(action).all():
-            self.stop()
+            if latch:
+                self.stop()
             raise ValueError("policy action must be finite with shape [10]")
         T_base_from_hand = hand_target_in_base(self.T_camera_from_base, action)
         if target_offset_base is not None:
             T_base_from_hand[:3, 3] += target_offset_base
-        self._validate_position_target(T_base_from_hand, current_hand, latch=True)
+        self._validate_position_target(T_base_from_hand, current_hand, latch=latch)
         grasp = float(action[9])
         if not 0 <= grasp <= 1:
-            self.stop()
+            if latch:
+                self.stop()
             raise ValueError("grasp output must be in [0,1]")
         return T_base_from_hand, grasp
 
@@ -100,8 +102,7 @@ class ActionSafety:
 
     def validate_motion_target(self, target: np.ndarray, current: np.ndarray, *, latch: bool = True):
         current = self._validate_position_target(target, current, latch=latch)
-        relative_rotation = current[:3, :3].T @ target[:3, :3]
-        rotation_step = np.arccos(np.clip((np.trace(relative_rotation) - 1.0) / 2.0, -1.0, 1.0))
+        rotation_step = rotation_distance_rad(current, target)
         rotation_limit = float(self.config["max_rotation_step_rad"])
         if rotation_step > rotation_limit:
             self._reject_limit(

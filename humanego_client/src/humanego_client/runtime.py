@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from functools import partial
 import logging
 from threading import Event, Lock
@@ -9,7 +10,8 @@ import uuid
 
 import numpy as np
 import torch
-from lerobot.inference import ChunkRuntime, ExecutionMode, ObservationSnapshot
+from lerobot.inference import ActionProvenance, ChunkRuntime, ExecutionMode, ObservationSnapshot
+from lerobot.policies import QueueSnapshot
 from lerobot.remote_inference.client import RequestCancelled
 from lerobot.remote_inference.protocol import ErrorCode, ProtocolError
 
@@ -17,6 +19,23 @@ from .remote import CHUNK_MERGE, connect_remote
 
 
 LOG = logging.getLogger("humanego_client.runtime")
+
+
+@dataclass(frozen=True)
+class PolicyStep:
+    action: np.ndarray
+    blend_step: int = 0
+    blend_steps: int = 0
+    blend_weight: float = 1.0
+    old_action: np.ndarray | None = None
+    old_source: ActionProvenance | None = None
+
+
+@dataclass
+class _ChunkTransition:
+    steps: int
+    previous: QueueSnapshot | None
+    index: int = 0
 
 
 class _ObservationChunkRuntime(ChunkRuntime):
@@ -28,7 +47,7 @@ class _ObservationChunkRuntime(ChunkRuntime):
 
 class RemoteChunkRunner:
     def __init__(self, client, config: dict, task: str, control_mode: str, *, episode=None,
-                 trace=None, episode_id=None):
+                 trace=None, episode_id=None, chunk_blend_steps: int = 0):
         self.client = client
         self.config = config
         self.task = task
@@ -36,6 +55,8 @@ class RemoteChunkRunner:
         self.episode_id = episode_id
         self.last_action_trace = None
         self._trace_next_chunk_step = 0
+        self.chunk_blend_steps = chunk_blend_steps
+        self._transition: _ChunkTransition | None = None
         self.ack_label = "record_ack" if control_mode == "record_only" else "publish_ack"
         self.runtime_now = time.monotonic()
         self.runtime = _ObservationChunkRuntime(
@@ -151,11 +172,14 @@ class RemoteChunkRunner:
         pending_matches = self.runtime.pending is request and self.runtime.generation == request.generation
         trimmed = 0
         unusable = False
+        previous = None
         if expired:
             self._discard_request(request)
             self.retrying_timeout = True
             accepted = False
         else:
+            if queue_before and self.chunk_blend_steps and self.commands_acknowledged and self._transition is None:
+                previous = self.runtime.queue.snapshot()
             accepted = self.runtime.accept(request, result, task_version=0)
             trimmed = self.runtime.last_accept.get("trimmed_actions", 0)
             unusable = self.runtime.last_accept.get("rejection") == "no usable aligned suffix"
@@ -164,6 +188,11 @@ class RemoteChunkRunner:
         queue_after = self.runtime.queue.qsize()
         added = queue_after if accepted else 0
         replaced = queue_before if accepted else 0
+        if accepted:
+            steps = min(self.chunk_blend_steps, added) if self.commands_acknowledged and added > 1 else 0
+            # An interrupted blend restarts from the last published pose. Its
+            # raw queued actions no longer describe the motion in progress.
+            self._transition = _ChunkTransition(steps, previous) if steps else None
         self.chunks_received += 1
         self.actions_received += received
         self.actions_added += added
@@ -192,6 +221,7 @@ class RemoteChunkRunner:
                 queue_before=queue_before, queue_after=queue_after, received_steps=received,
                 trimmed_steps=trimmed, replaced_steps=replaced, added_steps=added,
                 blended_steps=0 if expired else self.runtime.last_accept.get("blended_steps", 0),
+                tcp_blend_steps=self._transition.steps if accepted and self._transition is not None else 0,
                 first_chunk_step=trimmed if accepted else None,
                 last_chunk_step=trimmed + added - 1 if accepted else None,
                 observation_age_s=age, elapsed_since_send_s=None if sent_at is None else now - sent_at,
@@ -414,7 +444,33 @@ class RemoteChunkRunner:
             provenance.request_id,
             self.runtime.queue.qsize(),
         )
-        return action
+        transition = self._transition
+        if transition is None:
+            return PolicyStep(action)
+
+        index = transition.index
+        transition.index += 1
+        if transition.index >= transition.steps:
+            self._transition = None
+        if transition.steps == 1:
+            weight = 0.5
+        else:
+            progress = index / (transition.steps - 1)
+            weight = progress * progress * (3.0 - 2.0 * progress)
+        old_action = None
+        old_source = None
+        previous = transition.previous
+        if weight < 1.0 and previous is not None and previous.canonical_actions is not None and previous.provenance:
+            old_index = min(index, len(previous.provenance) - 1)
+            candidate_source = previous.provenance[old_index]
+            if (
+                candidate_source is not None
+                and self.runtime._same_context(candidate_source, provenance)
+                and 0 <= self.runtime_now - candidate_source.capture_time <= self.max_observation_age
+            ):
+                old_action = previous.canonical_actions[old_index].detach().cpu().numpy()
+                old_source = candidate_source
+        return PolicyStep(action, index + 1, transition.steps, weight, old_action, old_source)
 
     def command_acknowledged(self):
         self.commands_acknowledged += 1

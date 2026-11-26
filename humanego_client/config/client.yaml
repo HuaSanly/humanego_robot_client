@@ -53,6 +53,7 @@ robot:
 
 control:
   mode: execute  #record_only
+  chunk_blend_steps: 8  # TCP transition steps at a chunk switch. Set 0 to disable.
   action_horizon: 50
   action_hz: 30.0
   max_position_step_m: 0.10

@@ -78,6 +78,8 @@ The client sends RGB uint8 arrays shaped [480,640,3] for each rectified eye and 
 
 Policy IK solves for the configured hand origin (TCP) in `base_link`. It prioritizes TCP position and reuses the existing joint and Cartesian limits. If the FK position error exceeds 5 mm, it retries with position alone. A step that still misses the target or has no admissible solution is skipped. The motor controller retains the previous target and the client continues processing the remaining actions. The 0.20 rad target orientation tolerance applies when transitioning to a closed gripper. If it is exceeded, the arm may continue moving with the gripper open.
 
+`control.chunk_blend_steps` in `config/client.yaml` controls the TCP pose transition at each aligned chunk switch. The default is `8`, about 0.4 seconds at 20 played steps per second. `0` switches directly, and `1` blends the first incoming target halfway. During a longer transition the first target follows the valid old tail and the last follows the incoming chunk. A suffix with one usable action keeps its exact endpoint. Position and orientation are blended in the base frame. Each tick consumes one incoming action. The incoming grasp value still goes through the usual debounce and closing checks.
+
 ## Inference run logs
 
 Every inference launch creates a time-stamped directory under `runs/client_logs` in the client checkout. The terminal prints its full path as `RUN_LOGS directory=...`.
@@ -97,6 +99,7 @@ The files are saved in both `record_only` and `execute` mode.
 | `refill_requested` | Startup or refill decision, queue depth, configured and effective refill threshold, observation cursor, frame and feedback timestamps, and camera read and image processing timings. |
 | `observation_sent` | Send time, observation age, and the exact 10-value state published with the observation. Join to `refill_requested` by request identity. |
 | `chunk_received`, `chunk_merged` | Full decoded canonical action matrix, completion probability if valid, receipt time, then the aligned merge decision and counts for trimmed, replaced and added steps. A received chunk can be rejected without entering the queue. |
+| `chunk_transition` | Transition step and weight, old pose source, incoming TCP target, and blended TCP target passed to IK. The raw incoming action remains in `action_dequeued`. |
 | `action_dequeued`, `action_rejected` | The action and its source row, plus the reason when safety, IK, command construction or the episode deadline prevents dispatch. |
 | `ik_solution`, `grasp_deferred` | Requested TCP pose, FK of the candidate, TCP position and rotation residuals, solver duration, whether the position-only retry was used, and whether the closing request was held for orientation. The URDF end-effector position error is kept for comparison with older logs. The position acceptance threshold applies to `tcp_position_error_m`. |
 | `command_sent`, `command_result` | Motor command, target hand pose, grasp before and after the close delay, control-stage timings and the bridge reply. Join these rows by `command_id`. |

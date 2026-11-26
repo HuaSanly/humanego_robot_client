@@ -27,7 +27,7 @@ from .remote import CHUNK_MERGE, connect_remote
 from .ros_bridge import FeedbackUnavailable, RosBridgeClient
 from .runtime import RemoteChunkRunner
 from .trace import LOG_FORMAT, RunTrace
-from .transforms import urdf_ee_target_from_hand, validate_transform
+from .transforms import blend_tcp_targets, rotation_distance_rad, urdf_ee_target_from_hand, validate_transform
 
 LOG = logging.getLogger("humanego_client")
 DEFAULT_LOG_DIR = Path(__file__).resolve().parents[2] / "runs" / "client_logs"
@@ -78,6 +78,35 @@ def _solve_policy_tcp(runner, safety, ik, target_hand, T_urdf_ee_from_hand, curr
     return solution
 
 
+def _transition_target(runner, safety, step, model_target, last_tcp, current_tcp, target_offset_base):
+    target = model_target
+    source = None
+    old_provenance = None
+    if step.blend_weight < 1.0 and last_tcp is not None:
+        previous = last_tcp
+        source = "last_published_tcp"
+        if step.old_action is not None:
+            try:
+                previous, _ = safety.prepare_action(
+                    step.old_action, current_tcp, target_offset_base=target_offset_base, latch=False,
+                )
+                source = "old_chunk"
+                old_provenance = step.old_source
+            except ValueError:
+                LOG.debug("TCP_BLEND old target unavailable, using last published TCP", exc_info=True)
+        target = blend_tcp_targets(previous, model_target, step.blend_weight)
+    if step.blend_steps and runner.trace is not None:
+        runner.trace_event(
+            "chunk_transition", transition_step=step.blend_step, transition_steps=step.blend_steps,
+            incoming_weight=step.blend_weight, previous_source=source,
+            previous_request_id=None if old_provenance is None else old_provenance.request_id,
+            previous_capture_at_s=None if old_provenance is None else old_provenance.capture_time,
+            T_base_from_model_tcp=model_target.tolist(), T_base_from_blended_tcp=target.tolist(),
+            **runner.last_action_trace,
+        )
+    return target
+
+
 def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                   T_urdf_ee_from_hand, T_optical_from_urdf_camera, camera_frame,
                   *, target_offset_base=None, gripper_close_delay_s=0.0):
@@ -85,12 +114,14 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
     robot_cfg = config["robot"]
     max_state_age = float(config["ipc"]["max_state_age_s"])
     max_observation_age = float(config["server"]["max_observation_age_s"])
+    grasp_open_threshold = float(control["grasp_open_threshold"])
     period = 1.0 / float(control["action_hz"])
     next_tick = time.monotonic()
     last_observation_frame_at = -math.inf
     last_feedback_at = None
     last_action_at = None
     previous_joints = None
+    last_tcp = None
     last_grasp = 0.0
     gripper_close_at = None
     first_gripper_close_sent = False
@@ -172,12 +203,15 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
         if runner.timed_out():
             break
         now = time.monotonic()
-        action = runner.pop_action()
-        if action is not None:
+        step = runner.pop_action()
+        if step is not None:
             action_index = runner.actions_popped
             try:
-                target_hand, raw_grasp = safety.prepare_action(
-                    action, T_base_from_hand, target_offset_base=target_offset_base,
+                model_target, raw_grasp = safety.prepare_action(
+                    step.action, T_base_from_hand, target_offset_base=target_offset_base,
+                )
+                target_hand = _transition_target(
+                    runner, safety, step, model_target, last_tcp, T_base_from_hand, target_offset_base,
                 )
             except Exception as exc:
                 if runner.trace is not None:
@@ -185,6 +219,9 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                                        **runner.last_action_trace)
                 LOG.exception("action safety rejected action=%d", action_index)
                 raise
+            if not last_grasp and raw_grasp <= grasp_open_threshold:
+                safety.reset_grasp_debounce()
+                gripper_close_at = None
             LOG.debug(
                 "action prepared index=%d requested_grasp=%.3f",
                 action_index,
@@ -205,21 +242,24 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                     runner.log_queue_summary()
                     continue
                 stage = "motor_command"
+                grasp_rotation_error = solution.rotation_error_rad
+                if step.blend_weight < 1.0 and not last_grasp:
+                    grasp_rotation_error = rotation_distance_rad(solution.T_base_from_tcp, model_target)
                 grasp, deferred = safety.debounce_grasp(
                     raw_grasp, allow_close=bool(last_grasp) or (
-                        solution.rotation_error_rad <= IK_ROTATION_RESIDUAL_TOLERANCE_RAD
+                        grasp_rotation_error <= IK_ROTATION_RESIDUAL_TOLERANCE_RAD
                     ),
                 )
                 debounced_grasp = grasp
                 if deferred:
                     runner.trace_event(
                         "grasp_deferred", reason="tcp_rotation_residual",
-                        requested_grasp=raw_grasp, rotation_error_rad=solution.rotation_error_rad,
+                        requested_grasp=raw_grasp, rotation_error_rad=grasp_rotation_error, rotation_reference="model_tcp",
                         rotation_tolerance_rad=IK_ROTATION_RESIDUAL_TOLERANCE_RAD,
                         **(runner.last_action_trace or {"action_index": action_index}),
                     )
                     LOG.debug("GRASP_DEFERRED action=%d tcp_rotation_error_rad=%.4f",
-                              action_index, solution.rotation_error_rad)
+                              action_index, grasp_rotation_error)
                 if grasp and not last_grasp and gripper_close_delay_s > 0 and not first_gripper_close_sent:
                     command_at = time.monotonic()
                     if gripper_close_at is None:
@@ -272,6 +312,7 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                 first_gripper_close_sent = True
             last_grasp = grasp
             previous_joints = solution.joints
+            last_tcp = solution.T_base_from_tcp
             last_action_at = now
             runner.command_acknowledged()
             LOG.debug(
@@ -302,6 +343,9 @@ def run(config_path: str, control_mode: str | None = None, *, trace_dir=None):
 def _run(config, *, trace=None):
     robot_cfg = config["robot"]
     control = config["control"]
+    chunk_blend_steps = control.get("chunk_blend_steps", 8)
+    if type(chunk_blend_steps) is not int or chunk_blend_steps < 0:
+        raise ValueError("control.chunk_blend_steps must be a nonnegative integer")
     gripper_close_delay_s = float(control.get("gripper_close_delay_s", 0.0))
     if not math.isfinite(gripper_close_delay_s) or gripper_close_delay_s < 0:
         raise ValueError("control.gripper_close_delay_s must be finite and non-negative")
@@ -314,7 +358,7 @@ def _run(config, *, trace=None):
         trace.emit(
             "run_config", task=server_cfg["task"], mode=control["mode"],
             action_hz=float(control["action_hz"]), action_interval_s=float(server_cfg["action_interval_s"]),
-            chunk_merge=CHUNK_MERGE,
+            chunk_merge=CHUNK_MERGE, chunk_blend_steps=chunk_blend_steps,
             refill_s=float(server_cfg["refill_seconds"]), max_observation_age_s=float(server_cfg["max_observation_age_s"]),
             action_timeout_s=float(server_cfg["action_timeout_s"]), base_frame=robot_cfg["base_frame"],
             policy_pose_frame="left_rectified_optical", position_unit="m", joint_unit="rad",
@@ -397,7 +441,8 @@ def _run(config, *, trace=None):
             if trace is not None:
                 bridge.trace_context = {"episode_id": round_index, "phase": "policy"}
             runner = RemoteChunkRunner(remote, config["server"], config["server"]["task"], control["mode"],
-                                       episode=episode, trace=trace, episode_id=round_index)
+                                       episode=episode, trace=trace, episode_id=round_index,
+                                       chunk_blend_steps=chunk_blend_steps)
             safety = ActionSafety(control, np.eye(4))
             if episode is not None:
                 LOG.info("EPISODE_START round=%d generation=%d timeout_s=%.1f", round_index, remote.generation, episode.timeout_s)
