@@ -64,6 +64,7 @@ control:
   grasp_close_threshold: 0.65
   grasp_open_threshold: 0.45
   grasp_debounce_steps: 3
+  grasp_leveling_enabled: false  # Level the TCP before closing the gripper when enabled.
   gripper_close_delay_s: 0.0  # Delay the first debounced close request in each episode.
 
 episode:

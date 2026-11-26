@@ -84,10 +84,26 @@ def rotation_distance_rad(first: np.ndarray, second: np.ndarray) -> float:
     return float(np.arccos(np.clip((np.trace(relative) - 1.0) / 2.0, -1.0, 1.0)))
 
 
+def horizontal_tcp_target(target: np.ndarray, previous: np.ndarray | None = None) -> np.ndarray:
+    """Find the closest level orientation in base_link."""
+    rotation = target[:3, :3]
+    # Use both in-plane axes to find the best yaw, including when one axis is vertical.
+    heading = np.array([rotation[0, 0] + rotation[1, 1], rotation[1, 0] - rotation[0, 1]])
+    if np.linalg.norm(heading) < 1e-2:
+        # Nearly inverted poses give little yaw information.
+        heading = (previous if previous is not None else target)[:2, 0]
+    x, y = heading / np.linalg.norm(heading)
+    result = target.copy()
+    result[:3, :3] = [[x, -y, 0.0], [y, x, 0.0], [0.0, 0.0, 1.0]]
+    return result
+
+
 def blend_tcp_targets(previous: np.ndarray, incoming: np.ndarray, weight: float) -> np.ndarray:
     """Blend position and follow the shortest spherical rotation in the base frame."""
     if weight == 0.0:
         return previous
+    if weight == 1.0:
+        return incoming
     from scipy.spatial.transform import Rotation
 
     result = np.eye(4)

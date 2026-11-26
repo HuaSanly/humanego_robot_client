@@ -80,6 +80,8 @@ Policy IK solves for the configured hand origin (TCP) in `base_link`. It priorit
 
 `control.chunk_blend_steps` in `config/client.yaml` controls the TCP pose transition at each aligned chunk switch. The default is `8`, about 0.4 seconds at 20 played steps per second. `0` switches directly, and `1` blends the first incoming target halfway. During a longer transition the first target follows the valid old tail and the last follows the incoming chunk. A suffix with one usable action keeps its exact endpoint. Position and orientation are blended in the base frame. Each tick consumes one incoming action. The incoming grasp value still goes through the usual debounce and closing checks.
 
+`control.grasp_leveling_enabled: true` in `config/client.yaml` enables grasp leveling. A model close request starts a five-command ramp toward the closest horizontal TCP orientation in `base_link`, preserving TCP position and following the model heading. The correction uses the existing per-step rotation limit. It ramps out when the request is canceled or after the gripper moves past the configured close threshold. The gripper closes after the usual debounce when the IK result and fresh TCP feedback are both within 0.20 rad of the horizontal target. The default is `false`.
+
 ## Inference run logs
 
 Every inference launch creates a time-stamped directory under `runs/client_logs` in the client checkout. The terminal prints its full path as `RUN_LOGS directory=...`.
@@ -99,7 +101,8 @@ The files are saved in both `record_only` and `execute` mode.
 | `refill_requested` | Startup or refill decision, queue depth, configured and effective refill threshold, observation cursor, frame and feedback timestamps, and camera read and image processing timings. |
 | `observation_sent` | Send time, observation age, and the exact 10-value state published with the observation. Join to `refill_requested` by request identity. |
 | `chunk_received`, `chunk_merged` | Full decoded canonical action matrix, completion probability if valid, receipt time, then the aligned merge decision and counts for trimmed, replaced and added steps. A received chunk can be rejected without entering the queue. |
-| `chunk_transition` | Transition step and weight, old pose source, incoming TCP target, and blended TCP target passed to IK. The raw incoming action remains in `action_dequeued`. |
+| `chunk_transition` | Transition step and weight, old pose source, incoming TCP target, and blended TCP target before optional grasp leveling. The raw incoming action remains in `action_dequeued`. |
+| `grasp_leveling` | Leveling weight, input TCP pose, horizontal reference and adjusted IK target. `grasp_deferred` identifies the IK or feedback orientation check that delayed closing. |
 | `action_dequeued`, `action_rejected` | The action and its source row, plus the reason when safety, IK, command construction or the episode deadline prevents dispatch. |
 | `ik_solution`, `grasp_deferred` | Requested TCP pose, FK of the candidate, TCP position and rotation residuals, solver duration, whether the position-only retry was used, and whether the closing request was held for orientation. The URDF end-effector position error is kept for comparison with older logs. The position acceptance threshold applies to `tcp_position_error_m`. |
 | `command_sent`, `command_result` | Motor command, target hand pose, grasp before and after the close delay, control-stage timings and the bridge reply. Join these rows by `command_id`. |
