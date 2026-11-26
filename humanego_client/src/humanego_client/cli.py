@@ -9,7 +9,10 @@ def parse_args(argv=None):
     parser.add_argument("--config", required=True)
     parser.add_argument("--control-mode", choices=("record_only", "execute"))
     parser.add_argument("--log-level", choices=("INFO", "DEBUG"), default="INFO")
-    parser.add_argument("--trace-dir", type=Path, help="Write a numeric inference trace under this directory")
+    parser.add_argument(
+        "--trace-dir", type=Path,
+        help="Save inference logs under this directory (default: client runs/client_logs)",
+    )
     home_mode = parser.add_mutually_exclusive_group()
     home_mode.add_argument(
         "--capture-home-pose", action="store_true",

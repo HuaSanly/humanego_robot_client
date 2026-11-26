@@ -35,10 +35,11 @@ IK_POSITION_RESIDUAL_TOLERANCE_M = 0.12
 IK_ROTATION_RESIDUAL_TOLERANCE_RAD = 0.20
 
 
-def solve_ik_with_logging(ik, target_ee, joint_values, max_joint_delta_rad, action_index):
+def solve_ik_with_logging(ik, target_ee, joint_values, max_joint_delta_rad, action_index, *, report_solution=None):
     started_at = time.monotonic()
     try:
-        joint_targets = ik.solve(target_ee, joint_values, max_joint_delta_rad)
+        options = {} if report_solution is None else {"report_solution": report_solution}
+        joint_targets = ik.solve(target_ee, joint_values, max_joint_delta_rad, **options)
     except Exception:
         LOG.exception(
             "IK failed action=%d target_position_m=%s max_joint_delta_rad=%.4f",
@@ -194,7 +195,7 @@ class ArmIK:
 
     def solve(
         self, T_base_from_ee: np.ndarray, current: dict[str, float], max_delta_rad: float,
-        *, position_tolerance_m: float = IK_POSITION_RESIDUAL_TOLERANCE_M,
+        *, position_tolerance_m: float = IK_POSITION_RESIDUAL_TOLERANCE_M, report_solution=None,
     ) -> dict[str, float]:
         result = self.solve_joint_target(T_base_from_ee, current)
         for name, value in result.items():
@@ -209,6 +210,15 @@ class ArmIK:
         pos_error = np.linalg.norm(actual[:3, 3] - target[:3, 3])
         rot_delta = actual[:3, :3].T @ target[:3, :3]
         rot_error = np.arccos(np.clip((np.trace(rot_delta) - 1.0) / 2.0, -1.0, 1.0))
+        if report_solution is not None:
+            report_solution(
+                T_base_from_target_ee=target.tolist(),
+                T_base_from_solved_ee=actual.tolist(),
+                position_error_m=float(pos_error),
+                rotation_error_rad=float(rot_error),
+                position_tolerance_m=position_tolerance_m,
+                rotation_tolerance_rad=IK_ROTATION_RESIDUAL_TOLERANCE_RAD,
+            )
         if pos_error > position_tolerance_m or rot_error > IK_ROTATION_RESIDUAL_TOLERANCE_RAD:
             raise RuntimeError(
                 "IK residual too large: "

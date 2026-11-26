@@ -74,29 +74,35 @@ The client sends RGB uint8 arrays shaped [480,640,3] for each rectified eye and 
 
 `robot.control_offset_baselink_m` adds `[dX, dY, dZ]` in metres to each model target's XYZ after conversion to `base_link` and before motion checks and IK. The axes are +X forward, +Y left, and +Z up. The supplied `[0.035, 0.0, -0.02]` moves the target 35 mm forward and 20 mm down.
 
-## Numeric inference trace
+## Inference run logs
 
-Enable the trace when launching the inference client from this directory:
+Every inference launch creates a time-stamped directory under `runs/client_logs` in the client checkout. The terminal prints its full path as `RUN_LOGS directory=...`.
+
+- `client.log` contains the client's DEBUG messages, including chunk scheduling, queue status and errors. The terminal defaults to INFO.
+- `events.jsonl` contains numeric observations, actions, control timings and feedback. It contains no camera images.
+
+Use `--trace-dir` to choose a different parent directory. For example, from the client checkout:
 
     conda activate humanego
-    ./launch/humanego_client.sh --control-mode record_only --trace-dir runs/client_trace
+    ./launch/humanego_client.sh --control-mode record_only --trace-dir runs/client_logs
 
-Use `--control-mode execute` to record a supervised robot run. Each launch writes one `events.jsonl` inside a new run directory. The trace stores numeric state, actions and timing. Image data stays out of the trace. When the option is omitted, the client uses its normal terminal logs.
+The files are saved in both `record_only` and `execute` mode.
 
 | Event | What it records |
 | --- | --- |
 | `refill_requested`, `observation_sent` | Startup or refill decision, queue depth, configured and effective refill threshold, observation cursor, and the exact 10-value state published with the observation. |
 | `chunk_received`, `chunk_merged` | Full decoded canonical action matrix, completion probability if valid, receipt time, then the aligned merge decision and counts for trimmed, replaced and added steps. A received chunk can be rejected without entering the queue. |
 | `action_dequeued`, `action_rejected` | The actual dequeued action and its source row, plus the reason when safety, IK, command construction or the episode deadline prevents dispatch. |
-| `command_sent`, `command_result` | Exact 21-motor vector sent to the bridge, phase (startup, policy or reset), the hand target after applying the control offset and the grasp target when applicable, then the bridge result. Join these rows by `command_id`. |
-| `robot_feedback` | Measured joint positions and grasp, feedback time, and FK hand pose in the base frame from the policy control loop. |
+| `ik_solution` | Requested URDF end-effector pose, FK pose computed from the IK solution, position and rotation residuals, and their tolerances. To get the corresponding hand poses, multiply by `run_config.T_urdf_ee_from_hand`. |
+| `command_sent`, `command_result` | Motor command, target hand pose, grasp before and after the close delay, control-stage timings and the bridge reply. Join these rows by `command_id`. |
+| `robot_feedback` | Measured joint positions and grasp, feedback time, the FK hand pose in the base frame and the camera transform used by the policy control loop. |
 | Queue, request and session events | Empty and resumed queues, expired steps, failed or discarded requests, session resets and reconnects, and episode totals. |
 
 Each row has a sequence number `seq` and a local monotonic timestamp `t_mono_s`. Use `episode_id` to select a round and `(session_id, generation, request_id)` to connect an observation, its reply, the merge and the actions. `chunk_step` is a zero-based row in `chunk_received.actions`. `command_sent.feedback_captured_at_s` identifies the feedback sample used to calculate the command. The header records both coordinate frames, units, vector ordering and run settings. Clients and servers can join by request identity and compute local elapsed times using their own clocks.
 
 `published` means the bridge reported publication to ROS. Compare command targets with later `robot_feedback` to assess motion. `recorded` is the bridge's dry-run response. `unknown` can mean the command reached the bridge but the client did not receive a usable acknowledgment. A timeout during the local send has status `not_sent`.
 
-The background writer batches disk output and reports dropped events if its queue fills. On normal shutdown, `trace_end` reports `complete` and `dropped_events`. Treat a missing footer, `complete: false`, or a write error in the terminal as an incomplete capture.
+The background writer flushes both files periodically and drains its queue on shutdown. The `trace_end` footer reports `complete`, `dropped_events` and `dropped_log_lines`. Check the footer and terminal warnings before using a capture to investigate missing steps.
 
 ## Checks
 
