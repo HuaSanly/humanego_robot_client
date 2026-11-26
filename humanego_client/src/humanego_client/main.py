@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from functools import partial
 import logging
 import math
 from pathlib import Path
@@ -9,17 +8,19 @@ import time
 import numpy as np
 import yaml
 
-from .action_safety import ActionSafety
+from .action_safety import ActionSafety, MotionLimitError
 from .camera import USBStereoCamera
 from .cli import apply_control_mode, parse_args
 from .config import load_calibrations, load_config, load_yaml, require_finite_matrix, right_hand_transform
 from .episode import EpisodeConfig, capture_home_pose, initialize_arms, move_arms, wait_for_stable_feedback
 from .ik import (
+    IK_ROTATION_RESIDUAL_TOLERANCE_RAD,
+    TCP_POSITION_TOLERANCE_M,
     RightArmIK,
+    TCPIKUnavailable,
     URDFFrameFK,
     joint_feedback_map,
     motor_command_from_feedback,
-    solve_ik_with_logging,
 )
 from .observation import observation_state
 from .remote import CHUNK_MERGE, connect_remote
@@ -32,6 +33,51 @@ LOG = logging.getLogger("humanego_client")
 DEFAULT_LOG_DIR = Path(__file__).resolve().parents[2] / "runs" / "client_logs"
 
 
+def _solve_policy_tcp(runner, safety, ik, target_hand, T_urdf_ee_from_hand, current_hand,
+                      joint_values, max_joint_delta_rad, previous_joints):
+    started_at = time.monotonic()
+    try:
+        solution = ik.solve_tcp(
+            target_hand, T_urdf_ee_from_hand, joint_values, max_joint_delta_rad, previous=previous_joints,
+        )
+    except TCPIKUnavailable as exc:
+        runner.skip_ik_action(str(exc), elapsed_s=time.monotonic() - started_at, target_tcp=target_hand)
+        return None
+    elapsed = time.monotonic() - started_at
+    if runner.trace is not None:
+        target_ee = urdf_ee_target_from_hand(target_hand, T_urdf_ee_from_hand)
+        runner.trace_event(
+            "ik_solution",
+            T_base_from_target_tcp=target_hand.tolist(),
+            T_base_from_solved_tcp=solution.T_base_from_tcp.tolist(),
+            tcp_position_error_m=solution.position_error_m,
+            tcp_position_tolerance_m=TCP_POSITION_TOLERANCE_M,
+            T_base_from_target_ee=target_ee.tolist(),
+            T_base_from_solved_ee=solution.T_base_from_ee.tolist(),
+            position_error_m=float(np.linalg.norm(solution.T_base_from_ee[:3, 3] - target_ee[:3, 3])),
+            position_tolerance_m=None,
+            rotation_error_rad=solution.rotation_error_rad,
+            rotation_tolerance_rad=IK_ROTATION_RESIDUAL_TOLERANCE_RAD,
+            position_only=solution.position_only,
+            ik_elapsed_s=elapsed,
+            **runner.last_action_trace,
+        )
+    LOG.debug(
+        "IK_TCP action=%d elapsed_ms=%.1f position_error_mm=%.2f rotation_error_rad=%.4f position_only=%s",
+        runner.actions_popped, elapsed * 1000, solution.position_error_m * 1000,
+        solution.rotation_error_rad, solution.position_only,
+    )
+    if solution.position_error_m > TCP_POSITION_TOLERANCE_M:
+        runner.skip_ik_action("tcp_position_residual", elapsed_s=elapsed, target_tcp=target_hand)
+        return None
+    try:
+        safety.validate_motion_target(solution.T_base_from_tcp, current_hand, latch=False)
+    except MotionLimitError as exc:
+        runner.skip_ik_action("solved_tcp_motion_limit", elapsed_s=elapsed, target_tcp=target_hand, detail=str(exc))
+        return None
+    return solution
+
+
 def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                   T_urdf_ee_from_hand, T_optical_from_urdf_camera, camera_frame,
                   *, target_offset_base=None, gripper_close_delay_s=0.0):
@@ -42,6 +88,8 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
     next_tick = time.monotonic()
     last_feedback_at = None
     last_action_at = None
+    previous_joints = None
+    last_grasp = 0.0
     gripper_close_at = None
     first_gripper_close_sent = False
     while not runner.timed_out():
@@ -100,11 +148,14 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
             break
         now = time.monotonic()
         if now >= next_tick:
+            next_tick += period
+            if now - next_tick > period:
+                next_tick = now + period
             action = runner.pop_action()
             if action is not None:
                 action_index = runner.actions_popped
                 try:
-                    target_hand, grasp = safety.filter(
+                    target_hand, raw_grasp = safety.prepare_action(
                         action, T_base_from_hand, target_offset_base=target_offset_base,
                     )
                 except Exception as exc:
@@ -114,37 +165,48 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                     LOG.exception("action safety rejected action=%d", action_index)
                     raise
                 LOG.debug(
-                    "action accepted index=%d requested_grasp=%.3f",
+                    "action prepared index=%d requested_grasp=%.3f",
                     action_index,
-                    grasp,
+                    raw_grasp,
                 )
                 stage = "ik"
                 try:
-                    target_ee = urdf_ee_target_from_hand(target_hand, T_urdf_ee_from_hand)
-                    report_solution = None
-                    if runner.trace is not None:
-                        report_solution = partial(runner.trace_event, "ik_solution", **runner.last_action_trace)
                     ik_started_at = time.monotonic()
-                    joint_targets = solve_ik_with_logging(
-                        ik,
-                        target_ee,
-                        joint_values,
-                        float(control["max_joint_delta_rad"]),
-                        action_index,
-                        report_solution=report_solution,
+                    solution = _solve_policy_tcp(
+                        runner, safety, ik, target_hand, T_urdf_ee_from_hand, T_base_from_hand,
+                        joint_values, float(control["max_joint_delta_rad"]), previous_joints,
                     )
                     ik_ready_at = time.monotonic()
+                    if solution is None:
+                        if not last_grasp:
+                            safety.reset_grasp_debounce()
+                        gripper_close_at = None
+                        runner.log_queue_summary()
+                        continue
                     stage = "motor_command"
+                    grasp, deferred = safety.debounce_grasp(
+                        raw_grasp, allow_close=bool(last_grasp) or (
+                            solution.rotation_error_rad <= IK_ROTATION_RESIDUAL_TOLERANCE_RAD
+                        ),
+                    )
                     debounced_grasp = grasp
-                    if gripper_close_delay_s > 0 and not first_gripper_close_sent:
-                        if grasp == 0.0:
-                            gripper_close_at = None
-                        else:
-                            command_at = time.monotonic()
-                            if gripper_close_at is None:
-                                gripper_close_at = command_at + gripper_close_delay_s
-                            grasp = float(command_at >= gripper_close_at)
-                    command = motor_command_from_feedback(feedback_state["feedback"], joint_targets, grasp,
+                    if deferred:
+                        runner.trace_event(
+                            "grasp_deferred", reason="tcp_rotation_residual",
+                            requested_grasp=raw_grasp, rotation_error_rad=solution.rotation_error_rad,
+                            rotation_tolerance_rad=IK_ROTATION_RESIDUAL_TOLERANCE_RAD,
+                            **(runner.last_action_trace or {"action_index": action_index}),
+                        )
+                        LOG.debug("GRASP_DEFERRED action=%d tcp_rotation_error_rad=%.4f",
+                                  action_index, solution.rotation_error_rad)
+                    if grasp and not last_grasp and gripper_close_delay_s > 0 and not first_gripper_close_sent:
+                        command_at = time.monotonic()
+                        if gripper_close_at is None:
+                            gripper_close_at = command_at + gripper_close_delay_s
+                        grasp = float(command_at >= gripper_close_at)
+                    else:
+                        gripper_close_at = None
+                    command = motor_command_from_feedback(feedback_state["feedback"], solution.joints, grasp,
                                                           float(robot_cfg["gripper_open_angle_rad"]))
                 except Exception as exc:
                     if runner.trace is not None:
@@ -187,7 +249,10 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                         len(command),
                     )
                     raise
-                first_gripper_close_sent = first_gripper_close_sent or grasp == 1.0
+                if not last_grasp and grasp:
+                    first_gripper_close_sent = True
+                last_grasp = grasp
+                previous_joints = solution.joints
                 last_action_at = now
                 runner.command_acknowledged()
                 LOG.debug(
@@ -195,11 +260,8 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                     action_index,
                     control["mode"],
                     len(command),
-                    len(joint_targets),
+                    len(solution.joints),
                 )
-            next_tick += period
-            if now - next_tick > period:
-                next_tick = now + period
         runner.log_queue_summary()
         time.sleep(max(0.0, min(0.005, next_tick - time.monotonic())))
     return "timeout"
@@ -240,6 +302,8 @@ def _run(config, *, trace=None):
             policy_pose_frame="left_rectified_optical", position_unit="m", joint_unit="rad",
             control_offset_baselink_m=target_offset_base.tolist(), gripper_close_delay_s=gripper_close_delay_s,
             T_urdf_ee_from_hand=T_urdf_ee_from_hand.tolist(),
+            policy_tcp_position_tolerance_m=TCP_POSITION_TOLERANCE_M,
+            policy_grasp_rotation_tolerance_rad=IK_ROTATION_RESIDUAL_TOLERANCE_RAD,
             grasp_close_threshold=float(control["grasp_close_threshold"]),
             grasp_open_threshold=float(control["grasp_open_threshold"]),
             grasp_debounce_steps=int(control["grasp_debounce_steps"]),

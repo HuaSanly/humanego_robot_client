@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
 import math
-import time
 
 import numpy as np
 import xml.etree.ElementTree as ET
+
+from .transforms import validate_transform
 
 
 LOG = logging.getLogger("humanego_client")
@@ -33,35 +35,21 @@ MOTOR_COMMAND_INDEX = {
 RIGHT_GRIPPER_COMMAND_INDEX = 20
 IK_POSITION_RESIDUAL_TOLERANCE_M = 0.12
 IK_ROTATION_RESIDUAL_TOLERANCE_RAD = 0.20
+TCP_POSITION_TOLERANCE_M = 0.005
 
 
-def solve_ik_with_logging(ik, target_ee, joint_values, max_joint_delta_rad, action_index, *, report_solution=None):
-    started_at = time.monotonic()
-    try:
-        options = {} if report_solution is None else {"report_solution": report_solution}
-        joint_targets = ik.solve(target_ee, joint_values, max_joint_delta_rad, **options)
-    except Exception:
-        LOG.exception(
-            "IK failed action=%d target_position_m=%s max_joint_delta_rad=%.4f",
-            action_index,
-            np.round(target_ee[:3, 3], 4).tolist(),
-            max_joint_delta_rad,
-        )
-        raise
-    if LOG.isEnabledFor(logging.DEBUG):
-        joint_delta = {
-            name: round(float(value) - float(joint_values[name]), 4)
-            for name, value in joint_targets.items()
-        }
-        LOG.debug(
-            "IK solved action=%d elapsed_ms=%.1f target_position_m=%s joints=%s delta_rad=%s",
-            action_index,
-            (time.monotonic() - started_at) * 1000.0,
-            np.round(target_ee[:3, 3], 4).tolist(),
-            {name: round(float(value), 4) for name, value in joint_targets.items()},
-            joint_delta,
-        )
-    return joint_targets
+class TCPIKUnavailable(RuntimeError):
+    """No joint candidate could be computed for this policy step."""
+
+
+@dataclass(frozen=True)
+class TCPIKSolution:
+    joints: dict[str, float]
+    T_base_from_ee: np.ndarray
+    T_base_from_tcp: np.ndarray
+    position_error_m: float
+    rotation_error_rad: float
+    position_only: bool
 
 
 def joint_feedback_map(feedback: dict) -> dict[str, float]:
@@ -192,6 +180,85 @@ class ArmIK:
                 )
             result[name] = value
         return result
+
+    def solve_tcp(
+        self, T_base_from_target_tcp: np.ndarray, T_ee_from_tcp: np.ndarray,
+        current: dict[str, float], max_delta_rad: float, *, previous: dict[str, float] | None = None,
+    ) -> TCPIKSolution:
+        """Optimize the policy's TCP directly under the existing joint bounds."""
+        from scipy.optimize import least_squares
+        from scipy.spatial.transform import Rotation
+
+        target = validate_transform(T_base_from_target_tcp, "target TCP")
+        tool = validate_transform(T_ee_from_tcp, "TCP transform")
+        current_angles = np.array([current[name] for name in self.active_joint_names], dtype=np.float64)
+        if not np.isfinite(current_angles).all() or math.isnan(max_delta_rad) or max_delta_rad < 0:
+            raise ValueError("TCP IK requires finite joint feedback and a nonnegative joint delta limit")
+        urdf_lower, urdf_upper = np.array([self.joint_limits[name] for name in self.active_joint_names]).T
+        lower = np.maximum(urdf_lower, current_angles - max_delta_rad)
+        upper = np.minimum(urdf_upper, current_angles + max_delta_rad)
+        if np.any(lower > upper):
+            raise TCPIKUnavailable("empty_joint_bounds")
+
+        reference = (
+            current_angles if previous is None
+            else np.array([previous[name] for name in self.active_joint_names], dtype=np.float64)
+        )
+        reference = np.clip(reference, lower, upper)
+        # SciPy requires strict bounds for variables. Joints with a single
+        # allowed angle stay fixed at that angle during both solves.
+        free = lower < upper
+        full_seed = self._seed(current)
+        target_rotation_transpose = target[:3, :3].T
+
+        def evaluate(variables):
+            angles = reference.copy()
+            angles[free] = variables
+            full = full_seed.copy()
+            full[self.active_indices] = angles
+            ee = self.chain.forward_kinematics(full)
+            return angles, ee, ee @ tool
+
+        def position_residual(tcp):
+            return (tcp[:3, 3] - target[:3, 3]) / TCP_POSITION_TOLERANCE_M
+
+        def rotation_residual(tcp):
+            return Rotation.from_matrix(target_rotation_transpose @ tcp[:3, :3]).as_rotvec()
+
+        def weighted_residual(variables):
+            angles, _, tcp = evaluate(variables)
+            return np.concatenate((
+                position_residual(tcp),
+                0.25 * rotation_residual(tcp) / IK_ROTATION_RESIDUAL_TOLERANCE_RAD,
+                0.05 * (angles[free] - reference[free]) / 0.25,
+            ))
+
+        variables = reference[free]
+        bounds = (lower[free], upper[free])
+        if variables.size:
+            variables = least_squares(weighted_residual, variables, bounds=bounds, max_nfev=24).x
+        angles, ee, tcp = evaluate(variables)
+        position_error = float(np.linalg.norm(tcp[:3, 3] - target[:3, 3]))
+        position_only = bool(variables.size and position_error > TCP_POSITION_TOLERANCE_M)
+        if position_only:
+            variables = least_squares(
+                lambda values: position_residual(evaluate(values)[2]),
+                variables, bounds=bounds, max_nfev=12,
+            ).x
+            angles, ee, tcp = evaluate(variables)
+            position_error = float(np.linalg.norm(tcp[:3, 3] - target[:3, 3]))
+        if not np.isfinite(angles).all() or not np.isfinite(tcp).all():
+            raise TCPIKUnavailable("nonfinite_tcp_solution")
+        if np.any(angles < lower) or np.any(angles > upper):
+            raise TCPIKUnavailable("joint_solution_outside_bounds")
+        return TCPIKSolution(
+            joints=dict(zip(self.active_joint_names, map(float, angles), strict=True)),
+            T_base_from_ee=ee,
+            T_base_from_tcp=tcp,
+            position_error_m=position_error,
+            rotation_error_rad=float(np.linalg.norm(rotation_residual(tcp))),
+            position_only=position_only,
+        )
 
     def solve(
         self, T_base_from_ee: np.ndarray, current: dict[str, float], max_delta_rad: float,

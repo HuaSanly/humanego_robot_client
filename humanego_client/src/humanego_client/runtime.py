@@ -412,6 +412,23 @@ class RemoteChunkRunner:
     def command_acknowledged(self):
         self.commands_acknowledged += 1
 
+    def skip_ik_action(self, reason, *, elapsed_s, target_tcp, detail=None):
+        self.actions_abandoned += 1
+        # A skipped policy endpoint cannot count as successful completion.
+        was_draining = self.draining
+        if was_draining:
+            self.draining = False
+        if self.trace is not None:
+            self.trace_event(
+                "action_rejected", stage="ik", reason=reason, detail=detail,
+                T_base_from_target_tcp=target_tcp.tolist(), ik_elapsed_s=elapsed_s,
+                resumed_inference=was_draining, **self.last_action_trace,
+            )
+        LOG.log(
+            logging.WARNING if self.actions_abandoned == 1 else logging.DEBUG,
+            "IK_SKIP action=%d reason=%s detail=%s", self.actions_popped, reason, detail,
+        )
+
     def _discard_expired_actions(self) -> int:
         """Remove expired queued endpoints before ChunkRuntime can latch a fault."""
         now = self.runtime_now = time.monotonic()
