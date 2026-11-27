@@ -98,6 +98,8 @@ class RemoteChunkRunner:
         self.actions_expired = 0
         self.actions_abandoned = 0
         self.commands_acknowledged = 0
+        self.actions_cleared_for_grasp = 0
+        self._grasp_observation_after = float("-inf")
         self.empty_since = None
         if self.trace is not None:
             self.trace_event("episode_start", session_id=client.session_id, generation=client.generation,
@@ -249,6 +251,7 @@ class RemoteChunkRunner:
     def _consume_reply(self):
         future, request = self.future, self.request
         self.future = self.request = None
+        obsolete_for_grasp = request.observation.capture_time <= self._grasp_observation_after
         try:
             result = future.result()
         except Exception as exc:
@@ -257,6 +260,13 @@ class RemoteChunkRunner:
             self._trace_request(request, "request_failed", error=str(error), episode_timed_out=episode_timed_out,
                                 sent_at_s=self.sent_at)
             if episode_timed_out:
+                return
+            if obsolete_for_grasp and (
+                isinstance(exc, (RequestCancelled, TimeoutError)) or error in (ErrorCode.BUSY, ErrorCode.MALFORMED)
+            ):
+                self._discard_request(request)
+                self._trace_request(request, "request_discarded", reason="grasp_replan", error=str(error))
+                self.retrying_timeout = isinstance(exc, (RequestCancelled, TimeoutError))
                 return
             if isinstance(exc, (RequestCancelled, TimeoutError)):
                 self._discard_request(request)
@@ -270,7 +280,7 @@ class RemoteChunkRunner:
                 self.retry_at = time.monotonic() + 0.1
                 LOG.debug("OBS_DROPPED req=%s reason=remote_busy", request.request_id[:8])
                 return
-            if error == ErrorCode.TIMEOUT or (error == ErrorCode.STALE and self.retrying_timeout):
+            if error == ErrorCode.TIMEOUT or (error == ErrorCode.STALE and (self.retrying_timeout or obsolete_for_grasp)):
                 self._reopen_after_timeout(request)
                 return
             LOG.exception(
@@ -282,6 +292,10 @@ class RemoteChunkRunner:
                 error,
             )
             raise
+        if obsolete_for_grasp:
+            self._discard_request(request)
+            self._trace_request(request, "request_discarded", reason="grasp_replan")
+            return
         if self.done_threshold is None:
             self._accept_chunk(request, result)
             return
@@ -336,6 +350,8 @@ class RemoteChunkRunner:
                 self._raise_runtime_failure()
                 return
             features, captured_at, frame_context = observation
+            if captured_at <= self._grasp_observation_after:
+                return
             snapshot = ObservationSnapshot(features, captured_at, self.task, observation_id=uuid.uuid4().hex)
             snapshot = self.runtime.anchor_observation(snapshot)
             self.request = self.runtime.begin(snapshot)
@@ -377,6 +393,7 @@ class RemoteChunkRunner:
         return (
             self.cancelled.is_set()
             or self.timed_out()
+            or request.observation.capture_time <= self._grasp_observation_after
             or time.monotonic() - request.observation.capture_time > self.max_observation_age
         )
 
@@ -397,6 +414,39 @@ class RemoteChunkRunner:
                 self._pending_label(time.monotonic()),
             )
             raise RuntimeError(f"remote chunk runtime failed: {self.runtime.failure}")
+
+    def upcoming_grasps(self, steps: int) -> list[float]:
+        queue = self.runtime.queue
+        with queue.lock:
+            if queue.queue is None:
+                return []
+            start = queue.last_index
+            sources = queue._provenance_queue[start:start + steps]
+            grasps = queue.queue[start:start + len(sources), 9].tolist()
+        valid = []
+        for grasp, source in zip(grasps, sources, strict=True):
+            if source is None or self.runtime_now - source.capture_time > self.max_observation_age:
+                break
+            valid.append(grasp)
+        return valid
+
+    def replan_after_grasp(self, reason: str):
+        self._grasp_observation_after = time.monotonic()
+        runtime = self.runtime
+        with runtime.lock:
+            snapshot = runtime.queue.snapshot()
+            if snapshot.canonical_actions is not None:
+                runtime.queue.replace_future(snapshot.canonical_actions[:0], [], snapshot=snapshot)
+            runtime.current = None
+            runtime._last_anchor = None
+        discarded = len(snapshot.provenance)
+        self.actions_cleared_for_grasp += discarded
+        self._transition = None
+        self.draining = False
+        self.done_probability = None
+        self.empty_since = None
+        self.trace_event("grasp_replan", reason=reason, discarded_steps=discarded,
+                         observation_after_s=self._grasp_observation_after)
 
     def pop_action(self):
         self._discard_expired_actions()
@@ -593,7 +643,8 @@ class RemoteChunkRunner:
             self._trace_request(self.request, "request_discarded", reason="episode_closed")
         # Runtime faults can clear the accepted queue internally before teardown.
         cleared_runtime = (
-            self.actions_added - self.actions_popped - self.actions_expired - self.actions_replaced - remaining
+            self.actions_added - self.actions_popped - self.actions_expired - self.actions_replaced
+            - self.actions_cleared_for_grasp - remaining
         )
         self.runtime.invalidate(held=True)
         self.executor.shutdown(wait=False, cancel_futures=True)
@@ -602,6 +653,7 @@ class RemoteChunkRunner:
             observations_sent=self.observations_sent, chunks_processed=self.chunks_received,
             steps_received=self.actions_received, steps_added=self.actions_added,
             steps_expired=self.actions_expired, steps_replaced=self.actions_replaced,
+            steps_cleared_for_grasp=self.actions_cleared_for_grasp,
             steps_cleared_by_runtime=cleared_runtime, steps_cleared_on_stop=remaining,
             steps_dequeued=self.actions_popped, steps_abandoned=self.actions_abandoned,
             commands_acknowledged=self.commands_acknowledged,
