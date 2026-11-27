@@ -415,20 +415,29 @@ class RemoteChunkRunner:
             )
             raise RuntimeError(f"remote chunk runtime failed: {self.runtime.failure}")
 
-    def upcoming_grasps(self, steps: int) -> list[float]:
+    def upcoming_grasps(self, steps: int) -> tuple[list[float], ActionProvenance | None]:
+        now = time.monotonic()
         queue = self.runtime.queue
         with queue.lock:
             if queue.queue is None:
-                return []
+                return [], None
             start = queue.last_index
             sources = queue._provenance_queue[start:start + steps]
             grasps = queue.queue[start:start + len(sources), 9].tolist()
         valid = []
         for grasp, source in zip(grasps, sources, strict=True):
-            if source is None or self.runtime_now - source.capture_time > self.max_observation_age:
+            if (
+                source is None
+                or not 0 <= now - source.capture_time <= self.max_observation_age
+                or not 0.0 <= grasp <= 1.0
+            ):
                 break
             valid.append(grasp)
-        return valid
+        return valid, sources[0] if valid else None
+
+    def current_action_fresh(self) -> bool:
+        source = self.runtime.current
+        return source is not None and 0 <= time.monotonic() - source.capture_time <= self.max_observation_age
 
     def replan_after_grasp(self, reason: str):
         self._grasp_observation_after = time.monotonic()
