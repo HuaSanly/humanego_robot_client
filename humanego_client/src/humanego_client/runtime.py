@@ -24,6 +24,7 @@ LOG = logging.getLogger("humanego_client.runtime")
 @dataclass(frozen=True)
 class PolicyStep:
     action: np.ndarray
+    captured_at: float
     blend_step: int = 0
     blend_steps: int = 0
     blend_weight: float = 1.0
@@ -81,6 +82,7 @@ class RemoteChunkRunner:
         self.request = None
         self.retry_at = 0.0
         self.retrying_timeout = False
+        self._deferred_reconnect = None
         self.send_lock = Lock()
         self.sent_at = None
         self.sent_event = None
@@ -248,7 +250,7 @@ class RemoteChunkRunner:
             raise RuntimeError(f"action chunk rejected: {reason}")
         return accepted
 
-    def _consume_reply(self):
+    def _consume_reply(self, *, grasp_paused=False):
         future, request = self.future, self.request
         self.future = self.request = None
         obsolete_for_grasp = request.observation.capture_time <= self._grasp_observation_after
@@ -281,7 +283,13 @@ class RemoteChunkRunner:
                 LOG.debug("OBS_DROPPED req=%s reason=remote_busy", request.request_id[:8])
                 return
             if error == ErrorCode.TIMEOUT or (error == ErrorCode.STALE and (self.retrying_timeout or obsolete_for_grasp)):
-                self._reopen_after_timeout(request)
+                if grasp_paused:
+                    # Keep reading the gripper while the next session handshake waits.
+                    self._discard_request(request)
+                    self._deferred_reconnect = request
+                    self._trace_request(request, "session_reopen_deferred", reason="grasp_paused")
+                else:
+                    self._reopen_after_timeout(request)
                 return
             LOG.exception(
                 "INFERENCE_FAILED observation_id=%s request_id=%s obs_sent=%s elapsed_s=%.3f error=%s",
@@ -329,16 +337,21 @@ class RemoteChunkRunner:
         self.retrying_timeout = False
         self.retry_at = time.monotonic() + self.action_interval
 
-    def request_if_needed(self, sample_observation):
+    def request_if_needed(self, sample_observation, *, grasp_paused=False):
         """Poll inference and sample only when the queue needs another request."""
         self._log_observation_sent()
-        if self.closed or self.draining or self.timed_out():
+        if self.closed or self.timed_out():
             return
+        if self._deferred_reconnect is not None:
+            if grasp_paused:
+                return
+            request, self._deferred_reconnect = self._deferred_reconnect, None
+            self._reopen_after_timeout(request)
         if self.future is not None and self.future.done():
-            self._consume_reply()
-        if self.draining:
+            self._consume_reply(grasp_paused=grasp_paused)
+        self._discard_expired_actions()
+        if self.draining or self._deferred_reconnect is not None:
             return
-        self.runtime_now = time.monotonic()
         if (
             self.future is None
             and self.runtime_now >= self.retry_at
@@ -402,7 +415,13 @@ class RemoteChunkRunner:
             return False
         self._raise_runtime_failure()
         self._discard_expired_actions()
-        return self.runtime.queue.qsize() == 0
+        return self.draining and self.runtime.queue.qsize() == 0
+
+    def cancel_drain(self, reason):
+        if self.draining:
+            self.trace_event("episode_drain_cancelled", reason=reason, done_prob=self.done_probability)
+            self.draining = False
+            self.done_probability = None
 
     def _raise_runtime_failure(self):
         if self.runtime.failure is not None:
@@ -447,6 +466,13 @@ class RemoteChunkRunner:
         self.empty_since = None
         self.trace_event("grasp_replan", reason=reason, discarded_steps=discarded,
                          observation_after_s=self._grasp_observation_after)
+
+    def resume_after_grasp(self):
+        queued = self.runtime.queue.qsize()
+        steps = min(self.chunk_blend_steps, queued) if queued > 1 else 0
+        self._transition = _ChunkTransition(steps) if steps else None
+        self.trace_event("grasp_playback_resumed", after_action_index=self.actions_popped,
+                         queue_steps=queued, tcp_blend_steps=steps, **(self.last_action_trace or {}))
 
     def pop_action(self):
         self._discard_expired_actions()
@@ -496,7 +522,7 @@ class RemoteChunkRunner:
         )
         transition = self._transition
         if transition is None:
-            return PolicyStep(action)
+            return PolicyStep(action, provenance.capture_time)
 
         index = transition.index
         transition.index += 1
@@ -520,7 +546,7 @@ class RemoteChunkRunner:
             ):
                 old_action = previous.canonical_actions[old_index].detach().cpu().numpy()
                 old_source = candidate_source
-        return PolicyStep(action, index + 1, transition.steps, weight, old_action, old_source)
+        return PolicyStep(action, provenance.capture_time, index + 1, transition.steps, weight, old_action, old_source)
 
     def command_acknowledged(self):
         self.commands_acknowledged += 1
@@ -529,8 +555,7 @@ class RemoteChunkRunner:
         self.actions_abandoned += 1
         # A skipped policy endpoint cannot count as successful completion.
         was_draining = self.draining
-        if was_draining:
-            self.draining = False
+        self.cancel_drain("ik_action_skipped")
         if self.trace is not None:
             self.trace_event(
                 "action_rejected", stage="ik", reason=reason, detail=detail,
@@ -578,6 +603,7 @@ class RemoteChunkRunner:
                         if dropped == len(remaining_provenance) and runtime.pending is None:
                             runtime._last_anchor = None
         if dropped:
+            self.cancel_drain("queue_expired")
             if self.trace is not None:
                 self.trace_event("queue_expired", at=now, discarded_steps=dropped, queue_steps=queue.qsize(),
                                  request_id=remaining_provenance[0].request_id,
@@ -603,7 +629,7 @@ class RemoteChunkRunner:
             return f"{self.request.request_id[:8]}/sending/{now - self.request.submitted_at:.3f}s"
         return f"{self.request.request_id[:8]}/waiting/{max(0, now - sent_at):.3f}s"
 
-    def log_queue_summary(self):
+    def log_queue_summary(self, *, grasp_paused=False):
         now = time.monotonic()
         window = now - self.last_queue_log_at
         if window < 1.0:
@@ -614,7 +640,9 @@ class RemoteChunkRunner:
             queued = 0 if queue.queue is None else len(queue.queue) - queue.last_index
             provenance = queue._provenance_queue[queue.last_index] if queued and queue._provenance_queue else None
         head_ttl = "-" if provenance is None else f"{self.max_observation_age - (now - provenance.capture_time):.2f}s"
-        state = "empty" if self.empty_since is not None else "playing" if self.actions_popped else "startup"
+        state = "grasp_paused" if grasp_paused else (
+            "empty" if self.empty_since is not None else "playing" if self.actions_popped else "startup"
+        )
         last_popped, last_acknowledged, last_expired = self.last_status_counts
         self.last_status_counts = (self.actions_popped, self.commands_acknowledged, self.actions_expired)
         LOG.info(
