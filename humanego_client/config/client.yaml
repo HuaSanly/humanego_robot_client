@@ -65,7 +65,8 @@ control:
   grasp_open_threshold: 0.45
   grasp_debounce_steps: 3
   grasp_leveling_enabled: false  # Level the TCP before closing the gripper when enabled.
-  grasp_level_rotation_tolerance_deg: 25.0  # Closing tolerance for the leveled IK result and measured TCP.
+  grasp_rotation_tolerance_deg: 25.0  # IK rotation tolerance for closing the gripper without leveling.
+  grasp_level_rotation_tolerance_deg: 25.0  # Closing tolerance relative to the horizontal TCP reference.
   gripper_close_delay_s: 0.0  # Delay the first debounced close request in each episode.
 
 episode:

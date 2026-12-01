@@ -132,7 +132,8 @@ def _transition_target(runner, safety, step, model_target, last_tcp, current_tcp
 
 def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                   T_urdf_ee_from_hand, T_optical_from_urdf_camera, camera_frame,
-                  *, grasp_level_rotation_tolerance_rad, target_offset_base=None, gripper_close_delay_s=0.0):
+                  *, grasp_rotation_tolerance_rad, grasp_level_rotation_tolerance_rad,
+                  target_offset_base=None, gripper_close_delay_s=0.0):
     control = config["control"]
     robot_cfg = config["robot"]
     max_state_age = float(config["ipc"]["max_state_age_s"])
@@ -397,9 +398,12 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                 if not last_grasp and (level_reference is not None or step.blend_weight < 1.0):
                     reference = level_reference if level_reference is not None else model_target
                     grasp_rotation_error = rotation_distance_rad(solution.T_base_from_tcp, reference)
+                close_rotation_tolerance_rad = (
+                    grasp_level_rotation_tolerance_rad if level_reference is not None else grasp_rotation_tolerance_rad
+                )
                 grasp, deferred = safety.debounce_grasp(
                     raw_grasp, allow_close=level_reference is not None or bool(last_grasp) or (
-                        grasp_rotation_error <= IK_ROTATION_RESIDUAL_TOLERANCE_RAD
+                        grasp_rotation_error <= close_rotation_tolerance_rad
                     ),
                 )
                 debounced_grasp = grasp
@@ -407,14 +411,14 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                 feedback_rotation_error = None
                 feedback_age = None
                 if level_reference is not None and grasp and not last_grasp:
-                    if grasp_rotation_error > grasp_level_rotation_tolerance_rad:
+                    if grasp_rotation_error > close_rotation_tolerance_rad:
                         defer_reason = "level_ik_rotation_residual"
                     elif not pause_enabled:
                         feedback_rotation_error = rotation_distance_rad(T_base_from_hand, level_reference)
                         feedback_age = time.monotonic() - feedback_captured_at
                         if feedback_age > max_state_age:
                             defer_reason = "level_feedback_stale"
-                        elif feedback_rotation_error > grasp_level_rotation_tolerance_rad:
+                        elif feedback_rotation_error > close_rotation_tolerance_rad:
                             defer_reason = "level_feedback_rotation_residual"
                     if defer_reason is not None:
                         grasp = 0.0
@@ -432,10 +436,7 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                         feedback_rotation_error_rad=feedback_rotation_error,
                         feedback_age_s=feedback_age,
                         feedback_position_error_m=None,
-                        rotation_tolerance_rad=(
-                            grasp_level_rotation_tolerance_rad
-                            if level_reference is not None else IK_ROTATION_RESIDUAL_TOLERANCE_RAD
-                        ),
+                        rotation_tolerance_rad=close_rotation_tolerance_rad,
                         **(runner.last_action_trace or {"action_index": action_index}),
                     )
                     LOG.debug("GRASP_DEFERRED action=%d reason=%s tcp_rotation_error_rad=%.4f",
@@ -508,11 +509,8 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                 grasp_pause = _GraspPause(
                     started_at=time.monotonic(), source_expires_at=source_expires_at,
                     T_base_from_tcp=solution.T_base_from_tcp,
-                    T_base_from_rotation_reference=level_reference if level_reference is not None else model_target,
-                    rotation_tolerance_rad=(
-                        grasp_level_rotation_tolerance_rad if level_reference is not None
-                        else IK_ROTATION_RESIDUAL_TOLERANCE_RAD
-                    ),
+                    T_base_from_rotation_reference=solution.T_base_from_tcp,
+                    rotation_tolerance_rad=min(close_rotation_tolerance_rad, IK_ROTATION_RESIDUAL_TOLERANCE_RAD),
                     motor_positions=command,
                 )
                 runner.trace_event(
@@ -572,6 +570,10 @@ def _run(config, *, trace=None):
     grasp_leveling_enabled = control.get("grasp_leveling_enabled", False)
     if type(grasp_leveling_enabled) is not bool:
         raise ValueError("control.grasp_leveling_enabled must be a boolean")
+    grasp_rotation_tolerance_deg = float(control.get("grasp_rotation_tolerance_deg", 25.0))
+    if not 0.0 < grasp_rotation_tolerance_deg <= 180.0:
+        raise ValueError("control.grasp_rotation_tolerance_deg must be in (0, 180]")
+    grasp_rotation_tolerance_rad = math.radians(grasp_rotation_tolerance_deg)
     grasp_level_rotation_tolerance_deg = float(control.get("grasp_level_rotation_tolerance_deg", 25.0))
     if not 0.0 < grasp_level_rotation_tolerance_deg <= 180.0:
         raise ValueError("control.grasp_level_rotation_tolerance_deg must be in (0, 180]")
@@ -599,11 +601,12 @@ def _run(config, *, trace=None):
             T_urdf_ee_from_hand=T_urdf_ee_from_hand.tolist(),
             policy_tcp_position_tolerance_m=TCP_POSITION_TOLERANCE_M,
             policy_grasp_rotation_tolerance_rad=(
-                grasp_level_rotation_tolerance_rad if grasp_leveling_enabled else IK_ROTATION_RESIDUAL_TOLERANCE_RAD
+                grasp_level_rotation_tolerance_rad if grasp_leveling_enabled else grasp_rotation_tolerance_rad
             ),
             grasp_close_threshold=float(control["grasp_close_threshold"]),
             grasp_open_threshold=float(control["grasp_open_threshold"]),
             grasp_debounce_steps=int(control["grasp_debounce_steps"]),
+            grasp_rotation_tolerance_deg=grasp_rotation_tolerance_deg,
             grasp_leveling_enabled=grasp_leveling_enabled, grasp_leveling_steps=GRASP_LEVELING_STEPS,
             grasp_level_rotation_tolerance_deg=grasp_level_rotation_tolerance_deg,
             grasp_preview_steps=GRASP_PREVIEW_STEPS, grasp_hold_timeout_s=GRASP_HOLD_TIMEOUT_S,
@@ -688,6 +691,7 @@ def _run(config, *, trace=None):
             stop_reason = _play_episode(
                 runner, safety, config, camera, bridge, ik, camera_fk,
                 T_urdf_ee_from_hand, T_optical_from_urdf_camera, hand_eye["urdf_camera_frame"],
+                grasp_rotation_tolerance_rad=grasp_rotation_tolerance_rad,
                 grasp_level_rotation_tolerance_rad=grasp_level_rotation_tolerance_rad,
                 target_offset_base=target_offset_base if np.any(target_offset_base) else None,
                 gripper_close_delay_s=gripper_close_delay_s,
