@@ -470,7 +470,7 @@ class RemoteChunkRunner:
     def resume_after_grasp(self):
         queued = self.runtime.queue.qsize()
         steps = min(self.chunk_blend_steps, queued) if queued > 1 else 0
-        self._transition = _ChunkTransition(steps) if steps else None
+        self._transition = _ChunkTransition(steps, previous=None) if steps else None
         self.trace_event("grasp_playback_resumed", after_action_index=self.actions_popped,
                          queue_steps=queued, tcp_blend_steps=steps, **(self.last_action_trace or {}))
 
