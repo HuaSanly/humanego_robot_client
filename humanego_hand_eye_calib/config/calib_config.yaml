@@ -1,0 +1,41 @@
+# Relative to the package root (one level above this config directory).
+client_config_path: ../humanego_client/config/client.yaml
+# Optional original URDF hand-eye YAML for the comparison overlay and report.
+nominal_hand_eye_yaml: null
+
+board:
+  type: charuco  # charuco or chessboard
+  dictionary: DICT_4X4_50
+  squares_x: 5
+  squares_y: 7
+  square_length_m: 0.018
+  marker_length_m: 0.0135
+  min_corners: 6
+  legacy_pattern: false  # Only set for pre-4.6 ChArUco boards with even row counts.
+
+camera:
+  source: direct  # direct owns /dev/video0; ros reads the existing raw left topic.
+  work_width: 2400
+  work_height: 1800
+  ros_image_endpoint: tcp://127.0.0.1:5558
+  preview_width: 1200
+  preview_height: 900
+  # Optional ROS camera_calibration left.yaml, relative to this YAML.
+  left_intrinsics_yaml: null
+
+collection:
+  min_samples: 15
+  recommended_samples: 20
+  stillness_window_s: 0.35
+  max_joint_velocity_rad_s: 0.03
+  max_pnp_reproj_px: 2.0  # At 2400x1800; scales with work resolution.
+  min_pose_translation_m: 0.015
+  min_pose_rotation_deg: 5.0
+
+solver:
+  # Preferred initializer when its reprojection error ties the best (1%).
+  primary_method: DANIILIDIS
+  refine_reprojection: true
+  reprojection_loss: soft_l1  # soft_l1 or huber
+  outlier_reproj_px_threshold: 3.0  # At 2400x1800.
+  urdf_rotation_warn_deg: 25.0

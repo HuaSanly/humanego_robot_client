@@ -1,0 +1,149 @@
+from __future__ import annotations
+
+from argparse import ArgumentParser
+import math
+import os
+from pathlib import Path, PurePosixPath
+import stat
+import sys
+from tempfile import NamedTemporaryFile
+
+import numpy as np
+import yaml
+
+
+PACKAGE_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CONFIG = PACKAGE_ROOT / "config" / "calib_config.yaml"
+DEFAULT_DATA = PACKAGE_ROOT / "data"
+ARM_FRAMES = {
+    "right": "LinearclampinggripperJZ01_Link",
+    "left": "LinearclampinggripperJZ02_Link",
+}
+BASE_FRAME = "base_link"
+CAMERA_FRAME = "EYEL_Link"
+TRANSFORM_KEY = "T_optical_from_urdf_camera"
+NOMINAL_TRANSFORM = [[0., -1., 0., 0.], [0., 0., -1., 0.],
+                     [1., 0., 0., 0.], [0., 0., 0., 1.]]
+
+
+def import_client(config_path=None):
+    """Find the sibling source checkout when the client is not installed."""
+    candidates = [PACKAGE_ROOT.parent / "humanego_client" / "src"]
+    if config_path is not None:
+        candidates.insert(0, Path(config_path).parent.parent / "src")
+    for directory in candidates:
+        if (directory / "humanego_client" / "config.py").is_file():
+            path = str(directory)
+            if path not in sys.path:
+                sys.path.insert(0, path)
+            break
+
+
+def load_yaml(path):
+    with Path(path).open(encoding="utf-8") as stream:
+        value = yaml.safe_load(stream)
+    if not isinstance(value, dict):
+        raise ValueError(f"{path} must contain a YAML mapping")
+    return value
+
+
+def positive(value, name):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a positive number")
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a positive number")
+    return float(value)
+
+
+def integer(value, name, minimum=1):
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}")
+    return value
+
+
+def load_settings(path):
+    path = Path(path).resolve()
+    settings = load_yaml(path)
+    client_path = Path(settings["client_config_path"]).expanduser()
+    settings["client_config_path"] = (path.parent.parent / client_path).resolve()
+    if settings.get("nominal_hand_eye_yaml"):
+        settings["nominal_hand_eye_yaml"] = (
+            path.parent / Path(settings["nominal_hand_eye_yaml"]).expanduser()
+        ).resolve()
+    return settings
+
+
+def client_config(settings):
+    path = settings["client_config_path"]
+    import_client(path)
+    from humanego_client.config import load_config
+
+    client, root = load_config(path)
+    robot = client["robot"]
+    urdf = robot["urdf_path"]
+    # Keep the robot's absolute Linux path when solving offline on Windows.
+    if not PurePosixPath(urdf).is_absolute():
+        robot["urdf_path"] = str((root / Path(urdf).expanduser()).resolve())
+    if robot["base_frame"] != BASE_FRAME:
+        raise ValueError(f"client robot.base_frame must be {BASE_FRAME}")
+    return client
+
+
+def parse_hand_eye(document):
+    import_client()
+    from humanego_client.transforms import validate_transform
+
+    if document.get("base_frame") != BASE_FRAME or document.get("urdf_camera_frame") != CAMERA_FRAME:
+        raise ValueError(f"hand-eye frames must be {BASE_FRAME} and {CAMERA_FRAME}")
+    transform = validate_transform(document[TRANSFORM_KEY], TRANSFORM_KEY)
+    if not np.allclose(transform[3], [0, 0, 0, 1], atol=1e-6):
+        raise ValueError(f"{TRANSFORM_KEY} has an invalid homogeneous row")
+    return transform
+
+
+def nominal_hand_eye(settings, client):
+    path = settings.get("nominal_hand_eye_yaml")
+    if path:
+        return parse_hand_eye(load_yaml(path)), str(path)
+    path = client["calibration_dir"] / "hand_eye.yaml"
+    if path.is_file():
+        document = load_yaml(path)
+        if document.get("source") == "urdf_camera_link_axes":
+            return parse_hand_eye(document), str(path)
+    return np.asarray(NOMINAL_TRANSFORM), "humanego_urdf_camera_link_axes"
+
+
+def pixel_scale(size):
+    """Scale reference pixel thresholds by the RMS of the x/y resize ratios."""
+    width, height = size
+    return math.hypot(width / 2400, height / 1800) / math.sqrt(2)
+
+
+def atomic_write(path, payload):
+    path = Path(path)
+    with NamedTemporaryFile(dir=str(path.parent), prefix=f".{path.name}.", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        except BaseException:
+            stream.close()
+            temporary.unlink()
+            raise
+    try:
+        if path.exists():
+            temporary.chmod(stat.S_IMODE(path.stat().st_mode))
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+def cli(description, *, camera=False):
+    parser = ArgumentParser(description=description)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    if camera:
+        parser.add_argument("--camera-source", choices=("direct", "ros"))
+        parser.add_argument("--left-intrinsics-yaml", type=Path)
+    return parser

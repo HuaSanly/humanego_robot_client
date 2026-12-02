@@ -1,0 +1,22 @@
+<launch>
+  <arg name="include_stereo" default="false"/>
+  <arg name="start_image_bridge" default="true"/>
+  <arg name="device" default="/dev/video0"/>
+  <arg name="fps" default="30"/>
+  <arg name="image_topic" default="/stereo/left/image_raw"/>
+  <arg name="listen_endpoint" default="tcp://127.0.0.1:5558"/>
+  <arg name="max_image_age_s" default="1.0"/>
+
+  <include if="$(arg include_stereo)" file="$(find humanego_ros_adapter)/launch/camera_stereo.launch">
+    <arg name="device" value="$(arg device)"/>
+    <arg name="fps" value="$(arg fps)"/>
+  </include>
+
+  <node if="$(arg start_image_bridge)" pkg="humanego_hand_eye_calib"
+        type="ros_image_bridge.py" name="humanego_hand_eye_image_bridge"
+        launch-prefix="/usr/bin/python3" output="screen">
+    <param name="image_topic" value="$(arg image_topic)"/>
+    <param name="listen_endpoint" value="$(arg listen_endpoint)"/>
+    <param name="max_image_age_s" value="$(arg max_image_age_s)"/>
+  </node>
+</launch>
