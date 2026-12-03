@@ -29,6 +29,29 @@ class StereoDetection:
     combined_reproj_px: float
 
 
+def _detector_parameters(aruco):
+    factory = getattr(aruco, "DetectorParameters", None) or aruco.DetectorParameters_create
+    params = factory()
+    # Allow compact 13.5 mm markers to be detected at 0.3–1.2 m on 1080p/2400p frames
+    # (OpenCV's default minMarkerPerimeterRate=0.03 discards <14.4 px markers on 1920x1080).
+    for attr, value in (
+        ("minMarkerPerimeterRate", 0.008),
+        ("maxMarkerPerimeterRate", 4.0),
+        ("adaptiveThreshWinSizeMin", 3),
+        ("adaptiveThreshWinSizeMax", 35),
+        ("adaptiveThreshWinSizeStep", 6),
+        ("polygonalApproxAccuracyRate", 0.05),
+        ("cornerRefinementWinSize", 5),
+        ("cornerRefinementMaxIterations", 30),
+        ("cornerRefinementMinAccuracy", 0.05),
+    ):
+        if hasattr(params, attr):
+            setattr(params, attr, value)
+    if hasattr(params, "cornerRefinementMethod") and hasattr(aruco, "CORNER_REFINE_SUBPIX"):
+        params.cornerRefinementMethod = aruco.CORNER_REFINE_SUBPIX
+    return params
+
+
 class CalibrationBoard:
     def __init__(self, config):
         self.kind = config["type"]
@@ -61,6 +84,7 @@ class CalibrationBoard:
         self.dictionary = dictionary_factory(code)
         if self.columns * self.rows // 2 > len(self.dictionary.bytesList):
             raise ValueError("the selected dictionary cannot fill the ChArUco board")
+        self.parameters = _detector_parameters(aruco)
         self.modern = hasattr(aruco, "CharucoDetector") and hasattr(aruco, "CharucoBoard")
         if self.modern:
             self.board = aruco.CharucoBoard(
@@ -77,7 +101,34 @@ class CalibrationBoard:
             version = tuple(int(part) for part in cv2.__version__.split(".")[:2])
             if self.rows % 2 == 0 and bool(config.get("legacy_pattern")) != (version < (4, 6)):
                 raise ValueError("this OpenCV build requires its native even-row ChArUco layout")
-            self.parameters = aruco.DetectorParameters_create()
+
+    def _solve_pnp(self, obj, img, camera_matrix, distortion):
+        # Try SQPNP (avoids planar pose-flip local minima) and ITERATIVE, pick lowest RMSE.
+        flags_list = [cv2.SOLVEPNP_ITERATIVE]
+        if hasattr(cv2, "SOLVEPNP_SQPNP"):
+            flags_list.insert(0, cv2.SOLVEPNP_SQPNP)
+        best = None
+        for flag in flags_list:
+            try:
+                ok, rvec, tvec = cv2.solvePnP(obj, img, camera_matrix, distortion, flags=flag)
+            except cv2.error:
+                continue
+            if not ok:
+                continue
+            if hasattr(cv2, "solvePnPRefineLM"):
+                try:
+                    rvec, tvec = cv2.solvePnPRefineLM(obj, img, camera_matrix, distortion, rvec, tvec)
+                except cv2.error:
+                    pass
+            transform = pose(cv2.Rodrigues(rvec)[0], tvec)
+            if not np.isfinite(transform).all() or np.any(depths(obj, transform) <= 0):
+                continue
+            error = pixel_rmse(projection(obj, transform, camera_matrix, distortion) - img)
+            if not np.isfinite(error):
+                continue
+            if best is None or error < best[1]:
+                best = (transform, error)
+        return best
 
     def detect(self, bgr, camera_matrix, distortion):
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
@@ -92,17 +143,10 @@ class CalibrationBoard:
         img = np.ascontiguousarray(img, dtype=np.float64).reshape(-1, 2)
         if len(obj) < self.min_corners or np.linalg.matrix_rank(obj[:, :2] - obj[0, :2]) < 2:
             return None
-        ok, rvec, tvec = cv2.solvePnP(obj, img, camera_matrix, distortion, flags=cv2.SOLVEPNP_ITERATIVE)
-        if not ok:
+        solved = self._solve_pnp(obj, img, camera_matrix, distortion)
+        if solved is None:
             return None
-        if hasattr(cv2, "solvePnPRefineLM"):
-            rvec, tvec = cv2.solvePnPRefineLM(obj, img, camera_matrix, distortion, rvec, tvec)
-        transform = pose(cv2.Rodrigues(rvec)[0], tvec)
-        if not np.isfinite(transform).all() or np.any(depths(obj, transform) <= 0):
-            return None
-        error = pixel_rmse(projection(obj, transform, camera_matrix, distortion) - img)
-        if not np.isfinite(error):
-            return None
+        transform, error = solved
         return Detection(obj, img, np.asarray(ids).reshape(-1), transform, error)
 
     def detect_stereo(self, left_bgr, right_bgr, left_intrinsics, right_intrinsics,
@@ -130,20 +174,26 @@ class CalibrationBoard:
             initial = np.r_[cv2.Rodrigues(T_rect_left_from_board[:3, :3])[0].ravel(),
                             T_rect_left_from_board[:3, 3]]
             result = least_squares(residuals, initial, method="lm", x_scale="jac", max_nfev=80)
-            if not result.success or not np.isfinite(result.x).all() or not np.isfinite(result.fun).all():
-                return None
-            T_rect_left_from_board = pose(cv2.Rodrigues(result.x[:3])[0], result.x[3:])
-            T_rect_right_from_board = T_right_from_left @ T_rect_left_from_board
-            if (np.any(depths(left.object_points, T_rect_left_from_board) <= 0)
-                    or np.any(depths(right.object_points, T_rect_right_from_board) <= 0)):
-                return None
-            errors = result.fun.reshape(-1, 2)
-            left_count = len(left.object_points)
-            left = replace(left, T_optical_from_board=T_rect_left_from_board,
-                           reproj_px=pixel_rmse(errors[:left_count]))
-            right = replace(right, T_optical_from_board=T_rect_right_from_board,
-                            reproj_px=pixel_rmse(errors[left_count:]))
-            combined = pixel_rmse(errors)
+            accepted = False
+            if result.success and np.isfinite(result.x).all() and np.isfinite(result.fun).all():
+                candidate_left = pose(cv2.Rodrigues(result.x[:3])[0], result.x[3:])
+                candidate_right = T_right_from_left @ candidate_left
+                if (np.all(depths(left.object_points, candidate_left) > 0)
+                        and np.all(depths(right.object_points, candidate_right) > 0)):
+                    errors = result.fun.reshape(-1, 2)
+                    candidate_combined = pixel_rmse(errors)
+                    if candidate_combined <= max(3.0 * left.reproj_px, 4.0):
+                        left_count = len(left.object_points)
+                        T_rect_left_from_board = candidate_left
+                        left = replace(left, T_optical_from_board=candidate_left,
+                                       reproj_px=pixel_rmse(errors[:left_count]))
+                        right = replace(right, T_optical_from_board=candidate_right,
+                                        reproj_px=pixel_rmse(errors[left_count:]))
+                        combined = candidate_combined
+                        accepted = True
+            if not accepted:
+                # Fall back to the valid left-eye detection if stereo fusion is inconsistent.
+                right = None
         T_optical_from_board = pose(R_rect_from_raw.T, np.zeros(3)) @ T_rect_left_from_board
         return StereoDetection(T_optical_from_board, left, right, combined)
 
@@ -154,7 +204,11 @@ class CalibrationBoard:
                 parameters = aruco.CharucoParameters()
                 parameters.cameraMatrix = camera_matrix
                 parameters.distCoeffs = distortion
-                self.detector = aruco.CharucoDetector(self.board, parameters)
+                if hasattr(parameters, "tryRefineMarkers"):
+                    parameters.tryRefineMarkers = True
+                if hasattr(parameters, "minMarkers"):
+                    parameters.minMarkers = 1
+                self.detector = aruco.CharucoDetector(self.board, parameters, self.parameters)
                 self.detector_intrinsics = (camera_matrix.copy(), distortion.copy())
             old_matrix, old_distortion = self.detector_intrinsics
             if not np.array_equal(old_matrix, camera_matrix) or not np.array_equal(old_distortion, distortion):
@@ -173,7 +227,8 @@ class CalibrationBoard:
         if marker_ids is None:
             return None
         count, corners, ids = aruco.interpolateCornersCharuco(
-            markers, marker_ids, gray, self.board, cameraMatrix=camera_matrix, distCoeffs=distortion
+            markers, marker_ids, gray, self.board, cameraMatrix=camera_matrix, distCoeffs=distortion,
+            minMarkers=1,
         )
         if count >= self.min_corners:
             return self.board.chessboardCorners[ids.reshape(-1)], corners, ids

@@ -136,8 +136,14 @@ def collect(args, settings, client, output):
                 break
             try:
                 if key in (ord("s"), 32):
-                    if reproj is None or reproj > limit:
-                        message = "Capture rejected: check corner visibility and PnP error"
+                    if detection is None or reproj is None:
+                        message = "Capture rejected: board not detected"
+                    elif reproj > limit:
+                        if camera.is_stereo:
+                            message = (f"Capture rejected: PnP L={left.reproj_px:.2f}px "
+                                       f"Stereo={detection.combined_reproj_px:.2f}px > limit {limit:.2f}px")
+                        else:
+                            message = f"Capture rejected: PnP {reproj:.2f}px > limit {limit:.2f}px"
                     elif writer.records and frame.captured_at <= writer.records[-1]["image_captured_at_monotonic"]:
                         message = "Capture rejected: waiting for a new image"
                     else:

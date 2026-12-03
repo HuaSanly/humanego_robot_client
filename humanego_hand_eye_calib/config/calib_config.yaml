@@ -32,7 +32,7 @@ collection:
   recommended_samples: 20
   stillness_window_s: 0.35
   max_joint_velocity_rad_s: 0.03
-  max_pnp_reproj_px: 2.0  # At 2400x1800; scales with work resolution.
+  max_pnp_reproj_px: 3.5  # At 2400x1800 (~2.47 px at 1920x1080); scales with work resolution.
   min_pose_translation_m: 0.015
   min_pose_rotation_deg: 5.0
 
@@ -41,5 +41,5 @@ solver:
   primary_method: DANIILIDIS
   refine_reprojection: true
   reprojection_loss: soft_l1  # soft_l1 or huber
-  outlier_reproj_px_threshold: 3.0  # At 2400x1800.
+  outlier_reproj_px_threshold: 4.0  # At 2400x1800 (~2.83 px at 1920x1080).
   urdf_rotation_warn_deg: 25.0
