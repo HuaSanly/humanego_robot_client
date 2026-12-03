@@ -14,7 +14,7 @@ board:
   legacy_pattern: false  # Only set for pre-4.6 ChArUco boards with even row counts.
 
 camera:
-  source: direct  # direct owns /dev/video0; ros reads the existing raw left topic.
+  source: direct  # direct | ros | teleop_ros
   work_width: 2400
   work_height: 1800
   ros_image_endpoint: tcp://127.0.0.1:5558
@@ -22,6 +22,10 @@ camera:
   preview_height: 900
   # Optional ROS camera_calibration left.yaml, relative to this YAML.
   left_intrinsics_yaml: null
+  teleop_stereo_calibration_yaml: /home/nvidia/ROS/tele_ws/src/teleop_robot_bridge/config/calibration_stereo.yaml
+  # Set both dimensions to resize teleop frames, or leave both null for native resolution.
+  teleop_work_width: null
+  teleop_work_height: null
 
 collection:
   min_samples: 15

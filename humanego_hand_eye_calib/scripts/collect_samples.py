@@ -14,11 +14,11 @@ import _bootstrap  # noqa: F401
 from humanego_hand_eye_calib.board import CalibrationBoard
 from humanego_hand_eye_calib.camera_source import open_camera
 from humanego_hand_eye_calib.geometry import pose_delta
-from humanego_hand_eye_calib.gui import hud, open_window, show
+from humanego_hand_eye_calib.gui import hud, open_window, show, stereo_preview
 from humanego_hand_eye_calib.kinematics import FeedbackMonitor, RobotKinematics
 from humanego_hand_eye_calib.session import SessionWriter, read_session
 from humanego_hand_eye_calib.settings import (
-    DEFAULT_DATA, cli, client_config, integer, load_settings, nominal_hand_eye, pixel_scale, positive,
+    DEFAULT_DATA, cli, client_config, integer, load_settings, nominal_hand_eye, positive, reprojection_limit,
 )
 
 
@@ -65,13 +65,14 @@ def collect(args, settings, client, output):
     kinematics = RobotKinematics(client["robot"], (args.arm,))
     with ExitStack() as resources:
         camera, source = open_camera(settings["camera"], client, args.config,
-                                     args.camera_source, args.left_intrinsics_yaml)
+                                     args.camera_source, args.left_intrinsics_yaml, args.teleop_calib_yaml)
         resources.callback(camera.close)
         monitor = FeedbackMonitor(client["ipc"], collection, (args.arm,))
         resources.callback(monitor.close)
         intrinsics = camera.intrinsics
-        limit = reference_limit * pixel_scale(intrinsics.size)
-        writer = SessionWriter(output, args.arm, intrinsics, source, settings["board"], kinematics)
+        right_intrinsics = camera.right_intrinsics
+        limit = reprojection_limit(reference_limit, intrinsics.size, stereo=camera.is_stereo)
+        writer = SessionWriter(output, args.arm, intrinsics, source, settings["board"], kinematics, camera=camera)
         open_window(WINDOW, settings["camera"])
         resources.callback(cv2.destroyAllWindows)
         print(f"Session: {writer.path}")
@@ -80,6 +81,9 @@ def collect(args, settings, client, output):
         while True:
             try:
                 frame = camera.read()
+                if camera.intrinsics.size != intrinsics.size:
+                    raise TimeoutError(f"Resolution changed. Restore {intrinsics.size[0]}x{intrinsics.size[1]} "
+                                       "or start a new session.")
             except TimeoutError as exc:
                 image = np.zeros((480, 640, 3), dtype=np.uint8)
                 hud(image, [str(exc), "q/Esc quit"])
@@ -89,27 +93,50 @@ def collect(args, settings, client, output):
                 continue
 
             overlay = frame.bgr.copy()
-            detection = board.detect(frame.bgr, intrinsics.matrix, intrinsics.distortion)
+            right_overlay = None
+            if camera.is_stereo:
+                right_overlay = frame.right_bgr.copy()
+                detection = board.detect_stereo(
+                    frame.bgr, frame.right_bgr, intrinsics, right_intrinsics,
+                    camera.T_right_from_left, camera.rectification_rotation,
+                )
+                left = detection.left if detection is not None else None
+            else:
+                detection = left = board.detect(frame.bgr, intrinsics.matrix, intrinsics.distortion)
             motion = monitor.for_frame(frame.captured_at)
             poses = None if motion.state is None else kinematics.poses(motion.state.joints)[args.arm]
             _, diversity_message = diversity(poses, writer, translation_mm, rotation_deg)
-            detection_message = "Board not detected"
+            detection_message = "L:-- R:--   Board pose unavailable" if camera.is_stereo else "Board not detected"
+            reproj = None
             if detection is not None:
-                board.annotate(overlay, detection, intrinsics.matrix, intrinsics.distortion)
+                board.annotate(overlay, left, intrinsics.matrix, intrinsics.distortion)
                 distance = 100 * np.linalg.norm(detection.T_optical_from_board[:3, 3])
-                detection_message = (f"{len(detection.corner_ids)} corners   PnP {detection.reproj_px:.2f}/{limit:.2f} px"
-                                     f"   Range {distance:.1f} cm")
-            hud(overlay, [
+                reproj = left.reproj_px
+                if camera.is_stereo:
+                    right = detection.right
+                    if right is not None:
+                        board.annotate(right_overlay, right, right_intrinsics.matrix, right_intrinsics.distortion)
+                    count = len(right.corner_ids) if right is not None else 0
+                    reproj = max(left.reproj_px, detection.combined_reproj_px)
+                    detection_message = f"L:{len(left.corner_ids)} R:{count}   PnP L {left.reproj_px:.2f} px"
+                    if right is not None:
+                        detection_message += f"   Stereo {detection.combined_reproj_px:.2f} px"
+                    detection_message += f"   Limit {limit:.2f} px   Range {distance:.1f} cm"
+                else:
+                    detection_message = (f"{len(left.corner_ids)} corners   PnP {reproj:.2f}/{limit:.2f} px"
+                                         f"   Range {distance:.1f} cm")
+            preview = stereo_preview(overlay, right_overlay, settings["camera"]) if camera.is_stereo else overlay
+            hud(preview, [
                 f"{args.arm.upper()}  {len(writer.records)}/{recommended} poses (minimum {min_samples})   {source}",
                 detection_message, motion.message, diversity_message,
                 "Space/s capture | d/Backspace undo | c preview | q/Esc quit", message,
             ])
-            key = show(WINDOW, overlay)
+            key = show(WINDOW, preview)
             if key in (ord("q"), 27):
                 break
             try:
                 if key in (ord("s"), 32):
-                    if detection is None or detection.reproj_px > limit:
+                    if reproj is None or reproj > limit:
                         message = "Capture rejected: check corner visibility and PnP error"
                     elif writer.records and frame.captured_at <= writer.records[-1]["image_captured_at_monotonic"]:
                         message = "Capture rejected: waiting for a new image"
@@ -120,10 +147,11 @@ def collect(args, settings, client, output):
                         else:
                             poses = kinematics.poses(motion.state.joints)[args.arm]
                             close, diversity_message = diversity(poses, writer, translation_mm, rotation_deg)
-                            sample_overlay = frame.bgr.copy()
-                            board.annotate(sample_overlay, detection, intrinsics.matrix, intrinsics.distortion)
-                            hud(sample_overlay, [args.arm.upper(), detection_message, motion.message, diversity_message])
-                            writer.append(frame, sample_overlay, detection, motion.state, poses)
+                            if not camera.is_stereo:
+                                overlay = frame.bgr.copy()
+                                board.annotate(overlay, left, intrinsics.matrix, intrinsics.distortion)
+                            hud(overlay, [args.arm.upper(), detection_message, motion.message, diversity_message])
+                            writer.append(frame, overlay, detection, motion.state, poses, right_overlay=right_overlay)
                             message = f"Captured {writer.records[-1]['id']}"
                             if close:
                                 message += f" | {diversity_message}"
@@ -145,7 +173,7 @@ def collect(args, settings, client, output):
 
 
 def main():
-    parser = cli("Collect raw eye-to-hand calibration samples.", camera=True)
+    parser = cli("Collect eye-to-hand calibration samples.", camera=True)
     parser.add_argument("--arm", required=True, choices=("right", "left"))
     parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args()

@@ -11,6 +11,15 @@ def pose(rotation, translation):
     return transform
 
 
+def validate_rotation(rotation, name):
+    rotation = np.asarray(rotation, dtype=np.float64)
+    if (rotation.shape != (3, 3) or not np.isfinite(rotation).all()
+            or not np.allclose(rotation.T @ rotation, np.eye(3), rtol=0, atol=1e-6)
+            or not np.isclose(np.linalg.det(rotation), 1.0, rtol=0, atol=1e-6)):
+        raise ValueError(f"{name} must be a proper 3x3 rotation")
+    return rotation
+
+
 def projection(points, transform, camera_matrix, distortion):
     rvec = cv2.Rodrigues(transform[:3, :3])[0]
     pixels, _ = cv2.projectPoints(points, rvec, transform[:3, 3], camera_matrix, distortion)

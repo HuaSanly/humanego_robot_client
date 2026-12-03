@@ -8,7 +8,7 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 from .geometry import depths, pixel_rmse, pose, pose_delta, projection
-from .settings import import_client, integer, pixel_scale, positive
+from .settings import import_client, integer, pixel_scale, positive, reprojection_limit
 
 
 HAND_EYE_METHODS = ("TSAI", "PARK", "HORAUD", "ANDREFF", "DANIILIDIS")
@@ -44,6 +44,14 @@ def _deltas(first, second):
     return {"delta_trans_mm": delta_mm, "delta_rot_deg": delta_deg}
 
 
+def _views(session, sample, predicted_left):
+    yield sample.object_points, sample.image_points, session.intrinsics, predicted_left
+    if (sample.right_object_points is not None and session.right_intrinsics is not None
+            and session.T_right_from_left is not None):
+        yield (sample.right_object_points, sample.right_image_points, session.right_intrinsics,
+               session.T_right_from_left @ predicted_left)
+
+
 def _estimate_report(session, estimate, excluded=()):
     retained = [sample for sample in session.samples if sample.sample_id not in excluded]
     implied = implied_board_poses(replace(session, samples=tuple(retained)), estimate.T_optical_from_eyel)
@@ -52,19 +60,21 @@ def _estimate_report(session, estimate, excluded=()):
     rows = []
     total_squared = 0.0
     count = 0
-    intrinsics = session.intrinsics
-    scale = pixel_scale(intrinsics.size)
+    scale = pixel_scale(session.intrinsics.size)
+    T_rect_from_raw = pose(session.rectification_rotation, np.zeros(3))
+    rectified_camera = T_rect_from_raw @ estimate.T_optical_from_eyel
     for sample in session.samples:
-        predicted = estimate.T_optical_from_eyel @ sample.T_eyel_from_ee @ estimate.T_ee_from_board
-        visible = bool(np.all(depths(sample.object_points, predicted) > 0))
+        predicted_left = rectified_camera @ sample.T_eyel_from_ee @ estimate.T_ee_from_board
+        views = list(_views(session, sample, predicted_left))
+        corners = sum(len(obj) for obj, _, _, _ in views)
         error = None
-        if visible:
-            residual = projection(sample.object_points, predicted, intrinsics.matrix, intrinsics.distortion)
-            error = pixel_rmse(residual - sample.image_points)
+        if all(np.all(depths(obj, predicted) > 0) for obj, _, _, predicted in views):
+            residuals = [projection(obj, predicted, intrinsics.matrix, intrinsics.distortion) - img
+                         for obj, img, intrinsics, predicted in views]
+            error = pixel_rmse(np.concatenate(residuals))
             if not np.isfinite(error):
                 error = None
         samples_used = sample.sample_id not in excluded
-        corners = len(sample.object_points)
         if samples_used:
             if error is None:
                 raise ValueError("predicted calibration corners are behind the camera or nonfinite")
@@ -161,6 +171,7 @@ def _transform(parameters):
 def _refine(sessions, camera, boards, loss, robust_scale):
     """One camera block plus one independently mounted board block per session."""
     initial = np.concatenate([_parameters(camera), *[_parameters(board) for board in boards]])
+    rectifications = [pose(session.rectification_rotation, np.zeros(3)) for session in sessions]
 
     def unpack(parameters):
         return _transform(parameters[:6]), [_transform(parameters[6*i:6*(i+1)])
@@ -169,17 +180,18 @@ def _refine(sessions, camera, boards, loss, robust_scale):
     def residuals(parameters):
         camera, boards = unpack(parameters)
         errors = []
-        for session, board in zip(sessions, boards):
-            intrinsics = session.intrinsics
+        for session, board, T_rect_from_raw in zip(sessions, boards, rectifications):
+            rectified_camera = T_rect_from_raw @ camera
             for sample in session.samples:
-                predicted = camera @ sample.T_eyel_from_ee @ board
-                # Penalize steps towards/through the optical plane, where projection is singular.
-                z = depths(sample.object_points, predicted)
-                safe = predicted.copy()
-                safe[2, 3] += max(0., 0.001 - float(z.min()))
-                pixels = projection(sample.object_points, safe, intrinsics.matrix, intrinsics.distortion)
-                errors.append((pixels - sample.image_points).ravel())
-                errors.append(1e4 * np.maximum(0., 0.001 - z))
+                predicted_left = rectified_camera @ sample.T_eyel_from_ee @ board
+                for obj, img, intrinsics, predicted in _views(session, sample, predicted_left):
+                    # Penalize steps towards/through the optical plane, where projection is singular.
+                    z = depths(obj, predicted)
+                    safe = predicted.copy()
+                    safe[2, 3] += max(0., 0.001 - float(z.min()))
+                    pixels = projection(obj, safe, intrinsics.matrix, intrinsics.distortion)
+                    errors.append((pixels - img).ravel())
+                    errors.append(1e4 * np.maximum(0., 0.001 - z))
         return np.concatenate(errors)
 
     result = least_squares(residuals, initial, method="trf", loss=loss, f_scale=robust_scale,
@@ -194,23 +206,26 @@ def _refine(sessions, camera, boards, loss, robust_scale):
     return camera, boards, status
 
 
-def _outlier_ids(report, threshold):
+def _outlier_ids(report, threshold_px):
     return [sample["id"] for sample in report["samples"]
-            if sample["reproj_rmse_px_at_2400x1800"] is None
-            or sample["reproj_rmse_px_at_2400x1800"] > threshold]
+            if sample["reproj_rmse_px"] is None or sample["reproj_rmse_px"] > threshold_px]
+
+
+def _session_limit(session, threshold):
+    return reprojection_limit(threshold, session.intrinsics.size, stereo=session.right_intrinsics is not None)
 
 
 def _fit_arm(session, primary, minimum, loss, threshold, refine, drop_outliers):
     _check_motion(session, minimum)
     selected, estimate, methods = _closed_form(session, primary)
     refinement = None
-    robust_scale = threshold * pixel_scale(session.intrinsics.size)
+    robust_scale = _session_limit(session, threshold)
     if refine:
         camera, boards, refinement = _refine(
             [session], estimate.T_optical_from_eyel, [estimate.T_ee_from_board], loss, robust_scale)
         estimate = Estimate(camera, boards[0])
     before = _estimate_report(session, estimate)
-    flagged = _outlier_ids(before, threshold)
+    flagged = _outlier_ids(before, robust_scale)
     excluded = []
     retained = session
     if drop_outliers and flagged:
@@ -232,12 +247,14 @@ def _fit_arm(session, primary, minimum, loss, threshold, refine, drop_outliers):
         "session": str(session.path),
         "image_width": session.intrinsics.size[0],
         "image_height": session.intrinsics.size[1],
+        "image_frame": session.image_frame,
+        "outlier_threshold_px": robust_scale,
         "selected_method": selected,
         "methods": methods,
         "refinement": refinement,
         "flagged_outliers_before_refit": flagged,
         "excluded_samples": excluded,
-        "outliers_after_fit": _outlier_ids(report, threshold),
+        "outliers_after_fit": _outlier_ids(report, robust_scale),
     })
     return retained, estimate, report
 
@@ -306,13 +323,13 @@ def solve(sessions, collection, settings, nominal, *, drop_outliers=False):
         _, final, boards = min(candidates, key=lambda candidate: candidate[0])
         refinement = None
         if refine:
-            robust_scale = threshold * float(np.median([pixel_scale(s.intrinsics.size) for s in retained]))
+            robust_scale = float(np.median([_session_limit(session, threshold) for session in retained]))
             final, boards, refinement = _refine(retained, final, boards, loss, robust_scale)
         joint_arms = {}
         for session, board in zip(sessions, boards):
             excluded = arms[session.arm]["excluded_samples"]
             report = _estimate_report(session, Estimate(final, board), excluded)
-            report["outliers_after_fit"] = _outlier_ids(report, threshold)
+            report["outliers_after_fit"] = _outlier_ids(report, arms[session.arm]["outlier_threshold_px"])
             remaining = set(report["outliers_after_fit"]) - set(excluded)
             if remaining:
                 warnings.append(f"joint {session.arm} fit retains above-threshold frames: {', '.join(sorted(remaining))}")

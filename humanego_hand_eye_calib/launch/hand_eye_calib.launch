@@ -1,13 +1,17 @@
 <launch>
   <arg name="include_stereo" default="false"/>
+  <arg name="teleop" default="false"/>
   <arg name="start_image_bridge" default="true"/>
   <arg name="device" default="/dev/video0"/>
   <arg name="fps" default="30"/>
-  <arg name="image_topic" default="/stereo/left/image_raw"/>
+  <arg name="image_topic" default="$(eval '/data/left_eye_image' if arg('teleop') else '/stereo/left/image_raw')"/>
+  <arg name="right_image_topic" default="$(eval '/data/right_eye_image' if arg('teleop') else '')"/>
   <arg name="listen_endpoint" default="tcp://127.0.0.1:5558"/>
   <arg name="max_image_age_s" default="1.0"/>
+  <arg name="max_stereo_skew_s" default="0.05"/>
 
-  <include if="$(arg include_stereo)" file="$(find humanego_ros_adapter)/launch/camera_stereo.launch">
+  <include if="$(eval arg('include_stereo') and not arg('teleop'))"
+           file="$(find humanego_ros_adapter)/launch/camera_stereo.launch">
     <arg name="device" value="$(arg device)"/>
     <arg name="fps" value="$(arg fps)"/>
   </include>
@@ -16,7 +20,9 @@
         type="ros_image_bridge.py" name="humanego_hand_eye_image_bridge"
         launch-prefix="/usr/bin/python3" output="screen">
     <param name="image_topic" value="$(arg image_topic)"/>
+    <param name="right_image_topic" type="str" value="$(arg right_image_topic)"/>
     <param name="listen_endpoint" value="$(arg listen_endpoint)"/>
     <param name="max_image_age_s" value="$(arg max_image_age_s)"/>
+    <param name="max_stereo_skew_s" value="$(arg max_stereo_skew_s)"/>
   </node>
 </launch>

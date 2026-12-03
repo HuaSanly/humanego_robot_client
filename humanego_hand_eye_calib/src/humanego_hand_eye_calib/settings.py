@@ -119,6 +119,11 @@ def pixel_scale(size):
     return math.hypot(width / 2400, height / 1800) / math.sqrt(2)
 
 
+def reprojection_limit(reference_px, size, *, stereo=False):
+    scaled = reference_px * pixel_scale(size)
+    return max(scaled, 1.0) if stereo else scaled
+
+
 def atomic_write(path, payload):
     path = Path(path)
     with NamedTemporaryFile(dir=str(path.parent), prefix=f".{path.name}.", delete=False) as stream:
@@ -144,6 +149,7 @@ def cli(description, *, camera=False):
     parser = ArgumentParser(description=description)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     if camera:
-        parser.add_argument("--camera-source", choices=("direct", "ros"))
+        parser.add_argument("--camera-source", choices=("direct", "ros", "teleop_ros"))
         parser.add_argument("--left-intrinsics-yaml", type=Path)
+        parser.add_argument("--teleop-calib-yaml", type=Path)
     return parser

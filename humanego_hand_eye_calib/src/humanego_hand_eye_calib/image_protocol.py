@@ -6,6 +6,8 @@ import re
 
 
 IMAGE_PROTOCOL = "humanego_hand_eye_image_v1"
+GET_IMAGE = "get_image"
+GET_STEREO = "get_stereo"
 
 
 def loopback_endpoint(endpoint):

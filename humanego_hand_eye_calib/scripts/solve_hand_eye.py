@@ -82,7 +82,7 @@ def apply_solution(client, solution, payload, stamp):
 
 
 def main():
-    parser = cli("Solve eye-to-hand calibration from recorded raw sessions.")
+    parser = cli("Solve eye-to-hand calibration from recorded sessions.")
     parser.add_argument("--session", type=Path)
     parser.add_argument("--right-session", type=Path)
     parser.add_argument("--left-session", type=Path)

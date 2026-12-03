@@ -1,14 +1,23 @@
 from __future__ import annotations
 
 import cv2
+import numpy as np
 
-from .camera_source import image_size
+from .camera_source import image_size, resize_bgr
 
 
 def open_window(name, camera):
     width, height = image_size(camera, "preview_width", "preview_height")
     cv2.namedWindow(name, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
     cv2.resizeWindow(name, width, height)
+
+
+def stereo_preview(left, right, camera):
+    max_width, max_height = image_size(camera, "preview_width", "preview_height")
+    height, width = left.shape[:2]
+    scale = min(1., max_width / (2 * width), max_height / height)
+    eye_size = (max(1, round(width * scale)), max(1, round(height * scale)))
+    return np.hstack((resize_bgr(left, eye_size), resize_bgr(right, eye_size)))
 
 
 def show(name, image):

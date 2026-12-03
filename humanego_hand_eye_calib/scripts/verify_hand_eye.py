@@ -13,7 +13,7 @@ import _bootstrap  # noqa: F401
 
 from humanego_hand_eye_calib.camera_source import open_camera, StereoRectification
 from humanego_hand_eye_calib.geometry import depths, projection
-from humanego_hand_eye_calib.gui import hud, open_window, show
+from humanego_hand_eye_calib.gui import hud, open_window, show, stereo_preview
 from humanego_hand_eye_calib.kinematics import FeedbackMonitor, RobotKinematics
 from humanego_hand_eye_calib.settings import (
     DEFAULT_DATA, atomic_write, cli, client_config, load_settings, load_yaml, nominal_hand_eye, parse_hand_eye,
@@ -54,11 +54,13 @@ def draw_axes(image, intrinsics, transform, length, label, ghost):
                     font_scale, color, thickness, cv2.LINE_AA)
 
 
-def overlay(image, intrinsics, poses, hand_eye, R_left, *, ghost=False):
+def overlay(image, intrinsics, poses, hand_eye, R_left, *, T_right_from_left=None, ghost=False):
     from humanego_client.transforms import rectified_optical_from_base
 
     for side, frames in poses.items():
         T_camera_from_base = rectified_optical_from_base(frames["T_base_from_eyel"], hand_eye, R_left)
+        if T_right_from_left is not None:
+            T_camera_from_base = T_right_from_left @ T_camera_from_base
         prefix = side[0].upper() + (" nominal" if ghost else "")
         draw_axes(image, intrinsics, T_camera_from_base @ frames["T_base_from_ee"],
                   0.05, f"{prefix} EE", ghost)
@@ -80,19 +82,17 @@ def snapshot(image, folder, rectified):
 def verify(args, settings, client, hand_eye, nominal):
     arms = ("right", "left") if args.arm == "both" else (args.arm,)
     kinematics = RobotKinematics(client["robot"], arms)
-    stereo = load_yaml(client["calibration_dir"] / "stereo.yaml")
     rectified = args.rectified
     ghost = False
     with ExitStack() as resources:
         camera, source = open_camera(settings["camera"], client, args.config,
-                                     args.camera_source, args.left_intrinsics_yaml)
+                                     args.camera_source, args.left_intrinsics_yaml, args.teleop_calib_yaml)
         resources.callback(camera.close)
         monitor = FeedbackMonitor(client["ipc"], settings["collection"], arms)
         resources.callback(monitor.close)
         open_window(WINDOW, settings["camera"])
         resources.callback(cv2.destroyAllWindows)
         rectifier = None
-        identity = np.eye(3)
         while True:
             try:
                 frame = camera.read()
@@ -103,14 +103,20 @@ def verify(args, settings, client, hand_eye, nominal):
                     break
                 time.sleep(0.03)
                 continue
-            if rectified:
+            right_image = None
+            if camera.is_rectified:
+                image = frame.bgr.copy()
+                right_image = frame.right_bgr.copy()
+                intrinsics, rotation = camera.intrinsics, camera.rectification_rotation
+            elif rectified:
                 if rectifier is None:
+                    stereo = load_yaml(client["calibration_dir"] / "stereo.yaml")
                     rectifier = StereoRectification(stereo, camera.intrinsics)
                 image = rectifier.apply(frame.bgr)
                 intrinsics, rotation = rectifier.intrinsics, rectifier.rotation
             else:
                 image = frame.bgr.copy()
-                intrinsics, rotation = camera.intrinsics, identity
+                intrinsics, rotation = camera.intrinsics, camera.rectification_rotation
 
             motion = monitor.for_frame(frame.captured_at)
             if motion.state is not None:
@@ -118,25 +124,36 @@ def verify(args, settings, client, hand_eye, nominal):
                 if ghost:
                     overlay(image, intrinsics, poses, nominal, rotation, ghost=True)
                 overlay(image, intrinsics, poses, hand_eye, rotation)
+                if right_image is not None:
+                    if ghost:
+                        overlay(right_image, camera.right_intrinsics, poses, nominal, rotation,
+                                T_right_from_left=camera.T_right_from_left, ghost=True)
+                    overlay(right_image, camera.right_intrinsics, poses, hand_eye, rotation,
+                            T_right_from_left=camera.T_right_from_left)
+            status = "RECTIFIED" if rectified else "RAW"
+            rectification_hint = " | r raw/rectified"
+            if right_image is not None:
+                image = stereo_preview(image, right_image, settings["camera"])
+                status = "TELEOP RECTIFIED"
+                rectification_hint = ""
             hud(image, [
-                f"{args.arm.upper()}   {'RECTIFIED' if rectified else 'RAW'}   {source}   "
-                f"Nominal {'ON' if ghost else 'OFF'}",
+                f"{args.arm.upper()}   {status}   {source}   Nominal {'ON' if ghost else 'OFF'}",
                 motion.message,
-                "t nominal | r raw/rectified | s snapshot | q/Esc quit",
+                f"t nominal{rectification_hint} | s snapshot | q/Esc quit",
             ])
             key = show(WINDOW, image)
             if key in (ord("q"), 27):
                 break
             if key == ord("t"):
                 ghost = not ghost
-            elif key == ord("r"):
+            elif key == ord("r") and not camera.is_rectified:
                 rectified = not rectified
             elif key == ord("s"):
-                snapshot(image, args.snapshot_dir, rectified)
+                snapshot(image, args.snapshot_dir, rectified or camera.is_rectified)
 
 
 def main():
-    parser = cli("Overlay URDF EE and HumanEgo TCP axes on the live left camera image.", camera=True)
+    parser = cli("Overlay URDF EE and HumanEgo TCP axes on live camera images.", camera=True)
     parser.add_argument("--arm", choices=("right", "left", "both"), default="both")
     parser.add_argument("--hand-eye", type=Path)
     parser.add_argument("--rectified", action="store_true")

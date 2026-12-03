@@ -99,6 +99,53 @@ scripts/run_solve.sh --right-session data/right_01 --left-session data/left_01 \
 
 重新启用策略执行之前，复核 `humanego_client/config/client.yaml` 的 `robot.control_offset_baselink_m`。若该项曾补偿旧外参的偏差，记录原值并以 `[0.0, 0.0, 0.0]` 重新核查，再决定保留多少独立的控制补偿。`--apply` 只替换外参文件。
 
+## 6. VR 遥操共存模式（`teleop_ros`）
+
+### 启动图像桥
+
+按遥操的现有流程运行 `teleop_robot_bridge`，并启动 `humanego_ros_adapter` 提供电机反馈。在已加载 Noetic 工作区的 ROS 终端运行图像桥。切换前关闭占用同一图像桥端口的旧实例。遥操继续独占 `/dev/video0`，标定图像桥订阅已去畸变和校正的 `/data/left_eye_image` 与 `/data/right_eye_image`。保持 `include_stereo:=false`。
+
+```bash
+LD_PRELOAD=/lib/aarch64-linux-gnu/libgomp.so.1 \
+  roslaunch humanego_hand_eye_calib hand_eye_calib.launch teleop:=true
+```
+
+左右图像使用 ROS 消息时间戳配对，默认最大时间差为 0.05 秒。采集、验证默认读取 `/home/nvidia/ROS/tele_ws/src/teleop_robot_bridge/config/calibration_stereo.yaml`，可用 `--teleop-calib-yaml` 指向遥操实际使用的标定文件。默认按收到的分辨率缩放左右投影矩阵，可直接处理 1920 × 1080、1280 × 720 或 640 × 360。若需要固定工作分辨率，同时设置 `camera.teleop_work_width` 和 `camera.teleop_work_height`。使用原生分辨率时，修改遥操输出尺寸后请新建采集会话。
+
+### 采集左右臂并求解
+
+使用同一块 5 × 7 格、18 mm 的 ChArUco 板。尽量让两目都能看到标定板，并等待反馈显示静止后捕获。预览并排显示左、右目及各自的角点数量。双目均检测成功时联合拟合板位姿。仅左目成功时可保留左目观测。每个样本保存两目的原始和标注 PNG，双目元数据写入 `schema_version: 2` 会话。640 × 360 下，采集与求解的误差阈值下限均为 1.0 px。
+
+```bash
+scripts/run_collect.sh --arm right --camera-source teleop_ros --output-dir data/right_teleop
+scripts/run_collect.sh --arm left --camera-source teleop_ros --output-dir data/left_teleop
+scripts/run_solve.sh --right-session data/right_teleop --left-session data/left_teleop \
+  --output-dir data/dual_teleop
+```
+
+### 验证并恢复遥操配置
+
+先在遥操模式下检查两目的 EE 和 TCP 叠加。按 `t` 对照标称 URDF 投影。画面标为 `TELEOP RECTIFIED`，按 `r` 时保持当前校正视图。
+
+```bash
+scripts/run_verify.sh --arm both --camera-source teleop_ros \
+  --hand-eye data/dual_teleop/hand_eye_solved.yaml
+```
+
+随后停止遥操并释放相机，再用直接模式交叉验证。按 `r` 检查使用 `humanego_client/config/calibration/stereo.yaml` 的校正叠加，也检查原始左目叠加。两个模式都完成视觉检查后，再用相同的会话及求解参数加 `--apply`。
+
+```bash
+scripts/run_verify.sh --arm both --camera-source direct \
+  --hand-eye data/dual_teleop/hand_eye_solved.yaml
+```
+
+标定完成后，将遥操的参数文件从备份恢复。下次启动遥操时会读取恢复后的参数。
+
+```bash
+cd /home/nvidia/ROS/tele_ws/src/teleop_robot_bridge/config
+cp -p params.yaml.pre_hand_eye_calib.bak params.yaml
+```
+
 ## 坐标关系
 
 下标记法 `T_A_from_B` 表示把 B 中的点变换到 A。记 H 为 `EYEL_Link`，E 为所选臂的 URDF 夹爪，C 为原始左目 optical（X 向右、Y 向下、Z 向前），T 为板。
@@ -107,5 +154,6 @@ scripts/run_solve.sh --right-session data/right_01 --left-session data/left_01 \
 - 五种手眼算法使用 `T_E_from_H` 和 `T_C_from_T`，返回 `T_H_from_C`，写入前取逆。
 - Shah 和 Li 使用 `T_C_from_T @ T_T_from_E = T_C_from_H @ T_H_from_E`，第一组输出为 `T_T_from_E`，第二组输出为可直接写入的 `T_C_from_H`。
 - 重投影使用 `T_C_from_T = T_C_from_H @ T_H_from_E @ T_E_from_T`；校正视图则使用 `T_Crect_from_base = diag(R1,1) @ T_C_from_H @ inv(T_base_from_H)`。
+- 遥操模式用遥操的 `R1` 将位姿从原始左目转换到校正左目，右目投影再左乘 `T_right_from_left`，将位姿从校正左目转换到校正右目。单帧板位姿经 `R1.T` 转回原始左目，求解输出仍为 `T_C_from_H`。
 
 [OpenCV 4.13 手眼标定与机器人世界手眼标定接口](https://docs.opencv.org/4.13.0/d9/d0c/group__calib3d.html)

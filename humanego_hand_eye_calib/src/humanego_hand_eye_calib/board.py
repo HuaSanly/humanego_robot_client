@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import struct
 import zlib
@@ -19,6 +19,14 @@ class Detection:
     corner_ids: np.ndarray
     T_optical_from_board: np.ndarray
     reproj_px: float
+
+
+@dataclass(frozen=True)
+class StereoDetection:
+    T_optical_from_board: np.ndarray
+    left: Detection
+    right: Detection | None
+    combined_reproj_px: float
 
 
 class CalibrationBoard:
@@ -96,6 +104,48 @@ class CalibrationBoard:
         if not np.isfinite(error):
             return None
         return Detection(obj, img, np.asarray(ids).reshape(-1), transform, error)
+
+    def detect_stereo(self, left_bgr, right_bgr, left_intrinsics, right_intrinsics,
+                      T_right_from_left, R_rect_from_raw):
+        left = self.detect(left_bgr, left_intrinsics.matrix, left_intrinsics.distortion)
+        if left is None:
+            return None
+        right = self.detect(right_bgr, right_intrinsics.matrix, right_intrinsics.distortion)
+        T_rect_left_from_board = left.T_optical_from_board
+        combined = left.reproj_px
+        if right is not None:
+            from scipy.optimize import least_squares
+
+            def residual(detection, intrinsics, transform):
+                return (projection(detection.object_points, transform, intrinsics.matrix, intrinsics.distortion)
+                        - detection.image_points)
+
+            def residuals(parameters):
+                transform = pose(cv2.Rodrigues(parameters[:3])[0], parameters[3:])
+                return np.concatenate((
+                    residual(left, left_intrinsics, transform).ravel(),
+                    residual(right, right_intrinsics, T_right_from_left @ transform).ravel(),
+                ))
+
+            initial = np.r_[cv2.Rodrigues(T_rect_left_from_board[:3, :3])[0].ravel(),
+                            T_rect_left_from_board[:3, 3]]
+            result = least_squares(residuals, initial, method="lm", x_scale="jac", max_nfev=80)
+            if not result.success or not np.isfinite(result.x).all() or not np.isfinite(result.fun).all():
+                return None
+            T_rect_left_from_board = pose(cv2.Rodrigues(result.x[:3])[0], result.x[3:])
+            T_rect_right_from_board = T_right_from_left @ T_rect_left_from_board
+            if (np.any(depths(left.object_points, T_rect_left_from_board) <= 0)
+                    or np.any(depths(right.object_points, T_rect_right_from_board) <= 0)):
+                return None
+            errors = result.fun.reshape(-1, 2)
+            left_count = len(left.object_points)
+            left = replace(left, T_optical_from_board=T_rect_left_from_board,
+                           reproj_px=pixel_rmse(errors[:left_count]))
+            right = replace(right, T_optical_from_board=T_rect_right_from_board,
+                            reproj_px=pixel_rmse(errors[left_count:]))
+            combined = pixel_rmse(errors)
+        T_optical_from_board = pose(R_rect_from_raw.T, np.zeros(3)) @ T_rect_left_from_board
+        return StereoDetection(T_optical_from_board, left, right, combined)
 
     def _charuco_points(self, gray, camera_matrix, distortion):
         aruco = cv2.aruco
