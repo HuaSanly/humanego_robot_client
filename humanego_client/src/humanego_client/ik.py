@@ -36,6 +36,8 @@ RIGHT_GRIPPER_COMMAND_INDEX = 20
 IK_POSITION_RESIDUAL_TOLERANCE_M = 0.12
 IK_ROTATION_RESIDUAL_TOLERANCE_RAD = 0.20
 TCP_POSITION_TOLERANCE_M = 0.005
+IK_JOINT_STEP_WEIGHT = 0.35
+IK_POSITION_ONLY_JOINT_WEIGHT = 0.15
 
 
 class TCPIKUnavailable(RuntimeError):
@@ -204,6 +206,11 @@ class ArmIK:
             current_angles if previous is None
             else np.array([previous[name] for name in self.active_joint_names], dtype=np.float64)
         )
+        if previous is not None:
+            previous_lower = np.maximum(lower, reference - max_delta_rad)
+            previous_upper = np.minimum(upper, reference + max_delta_rad)
+            if np.all(previous_lower <= previous_upper):
+                lower, upper = previous_lower, previous_upper
         reference = np.clip(reference, lower, upper)
         # SciPy requires strict bounds for variables. Joints with a single
         # allowed angle stay fixed at that angle during both solves.
@@ -230,7 +237,14 @@ class ArmIK:
             return np.concatenate((
                 position_residual(tcp),
                 0.25 * rotation_residual(tcp) / IK_ROTATION_RESIDUAL_TOLERANCE_RAD,
-                0.05 * (angles[free] - reference[free]) / 0.25,
+                IK_JOINT_STEP_WEIGHT * (angles[free] - reference[free]) / 0.25,
+            ))
+
+        def position_only_residual(variables):
+            angles, _, tcp = evaluate(variables)
+            return np.concatenate((
+                position_residual(tcp),
+                IK_POSITION_ONLY_JOINT_WEIGHT * (angles[free] - reference[free]) / 0.25,
             ))
 
         variables = reference[free]
@@ -242,7 +256,7 @@ class ArmIK:
         position_only = bool(variables.size and position_error > TCP_POSITION_TOLERANCE_M)
         if position_only:
             variables = least_squares(
-                lambda values: position_residual(evaluate(values)[2]),
+                position_only_residual,
                 variables, bounds=bounds, max_nfev=12,
             ).x
             angles, ee, tcp = evaluate(variables)

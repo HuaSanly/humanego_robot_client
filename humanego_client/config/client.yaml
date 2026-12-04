@@ -60,10 +60,12 @@ control:
   max_rotation_step_rad: 0.8
   max_position_m: [1.0, 1.0, 1.4]
   min_position_m: [-1.0, -1.0, 0.0]
-  max_joint_delta_rad: 0.9
+  max_joint_delta_rad: 0.25
   grasp_close_threshold: 0.65
   grasp_open_threshold: 0.45
   grasp_debounce_steps: 3
+  grasp_settle_position_tolerance_m: 0.012  # Measured TCP position tolerance before closing the gripper.
+  grasp_settle_timeout_s: 1.8  # Wait budget for measured TCP to settle at the held grasp pose.
   grasp_leveling_enabled: false  # Level the TCP before closing the gripper when enabled.
   grasp_rotation_tolerance_deg: 25.0  # IK rotation tolerance for closing the gripper without leveling.
   grasp_level_rotation_tolerance_deg: 25.0  # Closing tolerance relative to the horizontal TCP reference.
