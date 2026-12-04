@@ -275,6 +275,75 @@ class ArmIK:
             position_only=position_only,
         )
 
+    def solve_tcp_pose(
+        self, T_base_from_target_tcp: np.ndarray, T_ee_from_tcp: np.ndarray,
+        current: dict[str, float], max_delta_rad: float, *,
+        position_tolerance_m: float = 0.002, rotation_tolerance_rad: float = 0.01,
+    ) -> TCPIKSolution:
+        """Solve directly for an exact TCP pose (both position and orientation) for jogging."""
+        from scipy.optimize import least_squares
+        from scipy.spatial.transform import Rotation
+
+        target = validate_transform(T_base_from_target_tcp, "target TCP")
+        tool = validate_transform(T_ee_from_tcp, "TCP transform")
+        current_angles = np.array([current[name] for name in self.active_joint_names], dtype=np.float64)
+        if not np.isfinite(current_angles).all() or math.isnan(max_delta_rad) or max_delta_rad < 0:
+            raise ValueError("TCP IK requires finite joint feedback and a nonnegative joint delta limit")
+        urdf_lower, urdf_upper = np.array([self.joint_limits[name] for name in self.active_joint_names]).T
+        lower = np.maximum(urdf_lower, current_angles - max_delta_rad)
+        upper = np.minimum(urdf_upper, current_angles + max_delta_rad)
+        if np.any(lower > upper):
+            raise ValueError("TCP IK joint bounds are empty")
+
+        seed = np.clip(current_angles, lower, upper)
+        free = lower < upper
+        full_seed = self._seed(current)
+        target_rotation_transpose = target[:3, :3].T
+
+        def evaluate(variables):
+            angles = seed.copy()
+            angles[free] = variables
+            full = full_seed.copy()
+            full[self.active_indices] = angles
+            ee = self.chain.forward_kinematics(full)
+            return angles, ee, ee @ tool
+
+        def rotation_error_vec(tcp):
+            return Rotation.from_matrix(target_rotation_transpose @ tcp[:3, :3]).as_rotvec()
+
+        def residual(variables):
+            angles, _, tcp = evaluate(variables)
+            return np.concatenate((
+                (tcp[:3, 3] - target[:3, 3]) / 0.001,
+                rotation_error_vec(tcp) / 0.005,
+                0.02 * (angles[free] - seed[free]),
+            ))
+
+        variables = seed[free]
+        if variables.size:
+            variables = least_squares(residual, variables, bounds=(lower[free], upper[free]), max_nfev=60).x
+        angles, ee, tcp = evaluate(variables)
+        position_error = float(np.linalg.norm(tcp[:3, 3] - target[:3, 3]))
+        rotation_error = float(np.linalg.norm(rotation_error_vec(tcp)))
+        if not np.isfinite(angles).all() or not np.isfinite(tcp).all():
+            raise ValueError("TCP IK produced a non-finite solution")
+        if np.any(angles < lower) or np.any(angles > upper):
+            raise ValueError("TCP IK solution exceeded joint bounds")
+        if position_error > position_tolerance_m or rotation_error > rotation_tolerance_rad:
+            raise RuntimeError(
+                "TCP IK residual too large: "
+                f"pos={position_error * 1000:.2f} mm (limit={position_tolerance_m * 1000:.1f} mm) "
+                f"rot={math.degrees(rotation_error):.2f} deg (limit={math.degrees(rotation_tolerance_rad):.2f} deg)"
+            )
+        return TCPIKSolution(
+            joints=dict(zip(self.active_joint_names, map(float, angles), strict=True)),
+            T_base_from_ee=ee,
+            T_base_from_tcp=tcp,
+            position_error_m=position_error,
+            rotation_error_rad=rotation_error,
+            position_only=False,
+        )
+
     def solve(
         self, T_base_from_ee: np.ndarray, current: dict[str, float], max_delta_rad: float,
         *, position_tolerance_m: float = IK_POSITION_RESIDUAL_TOLERANCE_M, report_solution=None,

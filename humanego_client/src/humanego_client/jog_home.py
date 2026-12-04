@@ -26,11 +26,12 @@ from .ik import (
     motor_positions_from_feedback,
 )
 from .ros_bridge import FeedbackUnavailable, RosBridgeClient
-from .transforms import urdf_ee_target_from_hand, validate_transform
+from .transforms import validate_transform
 
 
 STEPS = {"1": (0.005, 2.0), "2": (0.010, 5.0)}
-TRANSLATION_KEYS = {"w": (0, 1), "s": (0, -1), "a": (1, 1), "d": (1, -1), "r": (2, 1), "f": (2, -1)}
+# TCP local axes: +X left-to-right along rail, +Y finger roots to tips, +Z up.
+TRANSLATION_KEYS = {"w": (1, 1), "s": (1, -1), "a": (0, -1), "d": (0, 1), "q": (2, 1), "e": (2, -1)}
 ROTATION_KEYS = {"j": ("z", 1), "l": ("z", -1), "i": ("x", 1), "k": ("x", -1), "u": ("y", 1), "o": ("y", -1)}
 
 
@@ -73,7 +74,9 @@ def _jog_target(current, key, translation_m, rotation_deg):
     target = current.copy()
     if key in TRANSLATION_KEYS:
         axis, direction = TRANSLATION_KEYS[key]
-        target[axis, 3] += direction * translation_m
+        local_delta = np.zeros(3, dtype=np.float64)
+        local_delta[axis] = direction * translation_m
+        target[:3, 3] = current[:3, 3] + current[:3, :3] @ local_delta
     else:
         axis, direction = ROTATION_KEYS[key]
         local_rotation = Rotation.from_euler(axis, direction * rotation_deg, degrees=True).as_matrix()
@@ -109,16 +112,16 @@ def _draw(window, frame, mode, step, measured, status, recording_status=None, *,
     if gripper_target is not None:
         gripper_status = "CLOSED" if gripper_target >= 0.5 else "OPEN"
     lines = [
-        f"{side.upper()} arm TCP jog in {frame}  [{mode}]  {translation_m * 1000:g} mm / {rotation_deg:g} deg",
+        f"{side.upper()} arm TCP local jog ({frame})  [{mode}]  {translation_m * 1000:g} mm / {rotation_deg:g} deg",
         _pose_text(measured) if measured is not None else "Waiting for robot feedback",
         "",
-        "W/S X +/-   A/D Y +/-   R/F Z +/-",
-        "TCP axes: J/L yaw (Z) +/-   I/K pitch (X) +/-   U/O roll (Y) +/-",
-        "1 fine   2 coarse   Tab switch arm   Enter save   Q quit",
+        "TCP move: W/S fwd/back (+Y/-Y)   A/D left/right (-X/+X)   Q/E up/down (+Z/-Z)",
+        "TCP rot:  J/L yaw (Z) +/-        I/K pitch (X) +/-        U/O roll (Y) +/-",
+        "1 fine   2 coarse   Tab switch arm   Enter save   X quit",
         f"Space toggle gripper   Gripper target: {gripper_status}",
     ]
     if recording_status is not None:
-        lines.extend(["G open gripper   H close gripper   Q finish recording", recording_status])
+        lines.extend(["G open gripper   H close gripper   X finish recording", recording_status])
     lines.extend(["", status])
     window.erase()
     height, width = window.getmaxyx()
@@ -157,7 +160,7 @@ def _run_keys(window, bridge, arms, frame, control, max_age, output, *,
             key = None
         if isinstance(key, str):
             key = key.lower()
-        if key == "q":
+        if key == "x":
             return
         if recording is not None and recording.done():
             recording.result()
@@ -240,7 +243,7 @@ def _run_keys(window, bridge, arms, frame, control, max_age, output, *,
             joints = joint_feedback_map(state["feedback"])
             measured = ik.forward(joints) @ hand
             target = _jog_target(measured, key, *STEPS[step])
-            goal = ik.solve_joint_target(urdf_ee_target_from_hand(target, hand), joints)
+            goal = ik.solve_tcp_pose(target, hand, joints, float(control["max_joint_delta_rad"])).joints
             if mode == "execute":
                 feedback = bridge.get_state(max_age, require_motor_timestamps=True)["feedback"]
                 command = _jog_command(feedback, goal, arms, gripper_targets, gripper_open_angle)
