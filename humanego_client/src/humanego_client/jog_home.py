@@ -71,8 +71,11 @@ def _save_home(output, frame, pose, joints, ik):
             temporary.unlink(missing_ok=True)
 
 
-def _draw(window, frame, mode, step, measured, status, recording_status=None):
+def _draw(window, frame, mode, step, measured, status, recording_status=None, *, gripper_target=None):
     translation_m, rotation_deg = STEPS[step]
+    gripper_status = "--"
+    if gripper_target is not None:
+        gripper_status = "CLOSED" if gripper_target >= 0.5 else "OPEN"
     lines = [
         f"Right TCP jog in {frame}  [{mode}]  {translation_m * 1000:g} mm / {rotation_deg:g} deg",
         _pose_text(measured) if measured is not None else "Waiting for robot feedback",
@@ -80,6 +83,7 @@ def _draw(window, frame, mode, step, measured, status, recording_status=None):
         "W/S X +/-   A/D Y +/-   R/F Z +/-",
         "TCP axes: J/L yaw (Z) +/-   I/K pitch (X) +/-   U/O roll (Y) +/-",
         "1 fine   2 coarse   Enter save   Q quit",
+        f"Space toggle gripper   Gripper target: {gripper_status}",
     ]
     if recording_status is not None:
         lines.extend(["G open gripper   H close gripper   Q finish recording", recording_status])
@@ -92,7 +96,7 @@ def _draw(window, frame, mode, step, measured, status, recording_status=None):
 
 
 def _run_keys(window, bridge, ik, hand, frame, control, max_age, output, *,
-              recording=None, ready=None, gripper_open_angle=None):
+              gripper_open_angle, recording=None, ready=None):
     mode = control["mode"]
     step = "1"
     measured = None
@@ -108,7 +112,7 @@ def _run_keys(window, bridge, ik, hand, frame, control, max_age, output, *,
         recording_status = None
         if recording is not None:
             recording_status = "Recording NPZ" if ready.is_set() else "Waiting for the first observation"
-        _draw(window, frame, mode, step, measured, status, recording_status)
+        _draw(window, frame, mode, step, measured, status, recording_status, gripper_target=gripper_target)
         try:
             key = window.get_wch()
         except curses.error:
@@ -136,24 +140,36 @@ def _run_keys(window, bridge, ik, hand, frame, control, max_age, output, *,
         if key in STEPS:
             step = key
             continue
-        if recording is not None and key in ("g", "h"):
-            if mode == "execute":
-                try:
-                    feedback = bridge.get_state(max_age, require_motor_timestamps=True)["feedback"]
-                except FeedbackUnavailable as exc:
-                    status = f"Gripper step rejected: {exc}"
+        if key == " " or (recording is not None and key in ("g", "h")):
+            try:
+                if mode != "execute":
+                    status = "Gripper command skipped in record_only"
                     continue
-                target = float(key == "h")
+                feedback = bridge.get_state(max_age, require_motor_timestamps=True)["feedback"]
+                if not np.isfinite(gripper_open_angle) or gripper_open_angle <= 0:
+                    raise ValueError("gripper_open_angle_rad must be finite and positive")
+                if key in ("g", "h"):
+                    target = float(key == "h")
+                elif gripper_target is not None:
+                    target = 0.0 if gripper_target >= 0.5 else 1.0
+                else:
+                    measured_closed = float(np.clip(1.0 - feedback["feetech"][9] / gripper_open_angle, 0.0, 1.0))
+                    target = 0.0 if measured_closed >= 0.5 else 1.0
                 command = motor_command_from_feedback(feedback, {}, target, gripper_open_angle)
                 bridge.send_command(command, mode)
                 gripper_target = target
-                status = "Gripper open commanded" if key == "g" else "Gripper close commanded"
-            else:
-                status = "Gripper command skipped in record_only"
+                status = "Gripper open commanded" if target == 0.0 else "Gripper close commanded"
+            except (FeedbackUnavailable, ValueError) as exc:
+                status = f"Gripper step rejected: {exc}"
+            finally:
+                curses.flushinp()
             continue
         if key in ("\n", "\r", curses.KEY_ENTER):
             try:
-                _draw(window, frame, mode, step, measured, "Waiting for stable feedback to save", recording_status)
+                _draw(
+                    window, frame, mode, step, measured, "Waiting for stable feedback to save", recording_status,
+                    gripper_target=gripper_target,
+                )
                 state = wait_for_stable_feedback(bridge, max_age, ik.active_joint_names)
                 joints = joint_feedback_map(state["feedback"])
                 measured = ik.forward(joints) @ hand
@@ -196,7 +212,7 @@ def _run_keys(window, bridge, ik, hand, frame, control, max_age, output, *,
             curses.flushinp()
 
 
-def _jog_and_record(config, record_dir, jog_args):
+def _jog_and_record(config, record_dir, jog_args, *, gripper_open_angle):
     from .recording import record_observations
 
     stop, ready = Event(), Event()
@@ -205,7 +221,7 @@ def _jog_and_record(config, record_dir, jog_args):
         try:
             curses.wrapper(
                 _run_keys, *jog_args, recording=recording, ready=ready,
-                gripper_open_angle=float(config["robot"]["gripper_open_angle_rad"]),
+                gripper_open_angle=gripper_open_angle,
             )
         except KeyboardInterrupt:
             pass
@@ -228,10 +244,11 @@ def jog_home_pose(config, *, output_path: Path, record_dir=None):
     bridge = RosBridgeClient(ipc["endpoint"], int(ipc["timeout_ms"]))
     jog_args = (bridge, ik, hand, frame, config["control"], float(ipc["max_state_age_s"]), output_path)
     try:
+        gripper_open_angle = float(robot["gripper_open_angle_rad"])
         if record_dir is None:
-            curses.wrapper(_run_keys, *jog_args)
+            curses.wrapper(_run_keys, *jog_args, gripper_open_angle=gripper_open_angle)
         else:
-            _jog_and_record(config, record_dir, jog_args)
+            _jog_and_record(config, record_dir, jog_args, gripper_open_angle=gripper_open_angle)
     except KeyboardInterrupt:
         pass
     except (OSError, RuntimeError, ValueError) as exc:
