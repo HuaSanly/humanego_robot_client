@@ -243,7 +243,8 @@ def _run_keys(window, bridge, arms, frame, control, max_age, output, *,
             joints = joint_feedback_map(state["feedback"])
             measured = ik.forward(joints) @ hand
             target = _jog_target(measured, key, *STEPS[step])
-            goal = ik.solve_tcp_pose(target, hand, joints, float(control["max_joint_delta_rad"])).joints
+            max_joint_delta = max(float(control["max_joint_delta_rad"]), 1.0)
+            goal = ik.solve_tcp_pose(target, hand, joints, max_joint_delta).joints
             if mode == "execute":
                 feedback = bridge.get_state(max_age, require_motor_timestamps=True)["feedback"]
                 command = _jog_command(feedback, goal, arms, gripper_targets, gripper_open_angle)

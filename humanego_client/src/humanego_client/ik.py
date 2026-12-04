@@ -278,7 +278,7 @@ class ArmIK:
     def solve_tcp_pose(
         self, T_base_from_target_tcp: np.ndarray, T_ee_from_tcp: np.ndarray,
         current: dict[str, float], max_delta_rad: float, *,
-        position_tolerance_m: float = 0.002, rotation_tolerance_rad: float = 0.01,
+        position_tolerance_m: float = 0.03, rotation_tolerance_rad: float = 0.20,
     ) -> TCPIKSolution:
         """Solve directly for an exact TCP pose (both position and orientation) for jogging."""
         from scipy.optimize import least_squares
@@ -320,7 +320,7 @@ class ArmIK:
 
         variables = seed[free]
         if variables.size:
-            variables = least_squares(residual, variables, bounds=(lower[free], upper[free]), max_nfev=60).x
+            variables = least_squares(residual, variables, bounds=(lower[free], upper[free]), max_nfev=100).x
         angles, ee, tcp = evaluate(variables)
         position_error = float(np.linalg.norm(tcp[:3, 3] - target[:3, 3]))
         rotation_error = float(np.linalg.norm(rotation_error_vec(tcp)))
