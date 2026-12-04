@@ -49,20 +49,34 @@ class ActionSafety:
         open_th = float(self.config["grasp_open_threshold"])
         if open_th >= close_th:
             raise ValueError("grasp open threshold must be below close threshold")
-        desired = self.candidate
+        debounce_steps = max(1, int(self.config["grasp_debounce_steps"]))
         if grasp >= close_th:
-            desired = True
+            if not allow_close:
+                self.reset_grasp_debounce()
+                return 0.0, True
+            if self.gripper_closed:
+                self.candidate, self.candidate_count = True, 0
+            elif self.candidate:
+                self.candidate_count += 1
+            else:
+                self.candidate, self.candidate_count = True, 1
+            if not self.gripper_closed and self.candidate_count >= debounce_steps:
+                self.gripper_closed = True
+                self.candidate_count = 0
         elif grasp <= open_th:
-            desired = False
-        if desired and not allow_close:
-            self.reset_grasp_debounce()
-            return 0.0, True
-        if desired != self.candidate:
-            self.candidate, self.candidate_count = desired, 1
+            if not self.gripper_closed:
+                self.candidate, self.candidate_count = False, 0
+            elif not self.candidate:
+                self.candidate_count += 1
+            else:
+                self.candidate, self.candidate_count = False, 1
+            if self.gripper_closed and self.candidate_count >= debounce_steps:
+                self.gripper_closed = False
+                self.candidate_count = 0
         else:
-            self.candidate_count += 1
-        if self.candidate_count >= int(self.config["grasp_debounce_steps"]):
-            self.gripper_closed = self.candidate
+            # Hysteresis deadband: hold current state without advancing a pending transition.
+            self.candidate = self.gripper_closed
+            self.candidate_count = 0
         return float(self.gripper_closed), False
 
     def _reject_limit(self, message: str, *, latch: bool):
