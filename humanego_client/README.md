@@ -9,7 +9,7 @@
 - [`config/calibration/stereo.yaml`](config/calibration/stereo.yaml)
 - [`config/calibration/hand_eye.yaml`](config/calibration/hand_eye.yaml)
 
-点动时按空格切换右夹爪开闭，按回车保存原位，默认写入 `config/home_pose.yaml`。使用 `--config` 时，文件写在所选配置同目录下。
+点动时默认控制右臂，按 `Tab` 切换左右臂，按空格开闭当前夹爪，按回车保存当前臂原位，默认写入 `config/home_pose.yaml`。使用 `--config` 时，文件写在所选配置同目录下。
 
 ## 启动
 
