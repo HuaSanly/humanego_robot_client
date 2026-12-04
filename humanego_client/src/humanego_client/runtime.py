@@ -37,6 +37,7 @@ class _ChunkTransition:
     steps: int
     previous: QueueSnapshot | None
     index: int = 0
+    from_grasp: bool = False
 
 
 class _ObservationChunkRuntime(ChunkRuntime):
@@ -102,6 +103,7 @@ class RemoteChunkRunner:
         self.commands_acknowledged = 0
         self.actions_cleared_for_grasp = 0
         self._grasp_observation_after = float("-inf")
+        self._awaiting_grasp_chunk = False
         self.empty_since = None
         if self.trace is not None:
             self.trace_event("episode_start", session_id=client.session_id, generation=client.generation,
@@ -192,11 +194,15 @@ class RemoteChunkRunner:
         queue_after = self.runtime.queue.qsize()
         added = queue_after if accepted else 0
         replaced = queue_before if accepted else 0
+        resuming_grasp = accepted and self._awaiting_grasp_chunk
+        steps = 0
         if accepted:
-            steps = min(self.chunk_blend_steps, added) if self.commands_acknowledged and added > 1 else 0
+            if self.commands_acknowledged and (added > 1 or resuming_grasp):
+                steps = min(self.chunk_blend_steps, added)
             # An interrupted blend restarts from the last published pose. Its
             # raw queued actions no longer describe the motion in progress.
-            self._transition = _ChunkTransition(steps, previous) if steps else None
+            self._transition = _ChunkTransition(steps, previous, from_grasp=resuming_grasp) if steps else None
+            self._awaiting_grasp_chunk = False
         self.chunks_received += 1
         self.actions_received += received
         self.actions_added += added
@@ -225,11 +231,14 @@ class RemoteChunkRunner:
                 queue_before=queue_before, queue_after=queue_after, received_steps=received,
                 trimmed_steps=trimmed, replaced_steps=replaced, added_steps=added,
                 blended_steps=0 if expired else self.runtime.last_accept.get("blended_steps", 0),
-                tcp_blend_steps=self._transition.steps if accepted and self._transition is not None else 0,
+                tcp_blend_steps=steps,
                 first_chunk_step=trimmed if accepted else None,
                 last_chunk_step=trimmed + added - 1 if accepted else None,
                 observation_age_s=age, elapsed_since_send_s=None if sent_at is None else now - sent_at,
             )
+            if resuming_grasp:
+                self._trace_request(request, "grasp_playback_resumed", after_action_index=self.actions_popped,
+                                    queue_steps=queue_after, tcp_blend_steps=steps)
         LOG.log(
             logging.INFO if accepted else logging.WARNING if expired or unusable else logging.ERROR,
             "CHUNK_RX req=%s elapsed=%.0fms obs_age=%.0fms received=%d added=%d rejected=%d "
@@ -253,7 +262,12 @@ class RemoteChunkRunner:
     def _consume_reply(self, *, grasp_paused=False):
         future, request = self.future, self.request
         self.future = self.request = None
-        obsolete_for_grasp = request.observation.capture_time <= self._grasp_observation_after
+        discard_reason = None
+        if request.observation.capture_time <= self._grasp_observation_after:
+            discard_reason = "grasp_replan"
+        elif grasp_paused:
+            # Both a stable close and a settle timeout replan from fresh feedback.
+            discard_reason = "grasp_paused"
         try:
             result = future.result()
         except Exception as exc:
@@ -263,14 +277,13 @@ class RemoteChunkRunner:
                                 sent_at_s=self.sent_at)
             if episode_timed_out:
                 return
-            if obsolete_for_grasp and (
-                isinstance(exc, (RequestCancelled, TimeoutError)) or error in (ErrorCode.BUSY, ErrorCode.MALFORMED)
-            ):
+            local_timeout = isinstance(exc, (RequestCancelled, TimeoutError))
+            if discard_reason and (local_timeout or error in (ErrorCode.BUSY, ErrorCode.MALFORMED)):
                 self._discard_request(request)
-                self._trace_request(request, "request_discarded", reason="grasp_replan", error=str(error))
-                self.retrying_timeout = isinstance(exc, (RequestCancelled, TimeoutError))
+                self._trace_request(request, "request_discarded", reason=discard_reason, error=str(error))
+                self.retrying_timeout |= local_timeout
                 return
-            if isinstance(exc, (RequestCancelled, TimeoutError)):
+            if local_timeout:
                 self._discard_request(request)
                 self.retrying_timeout = True
                 reason = "observation_expired" if isinstance(exc, RequestCancelled) else "reply_timeout"
@@ -282,7 +295,7 @@ class RemoteChunkRunner:
                 self.retry_at = time.monotonic() + 0.1
                 LOG.debug("OBS_DROPPED req=%s reason=remote_busy", request.request_id[:8])
                 return
-            if error == ErrorCode.TIMEOUT or (error == ErrorCode.STALE and (self.retrying_timeout or obsolete_for_grasp)):
+            if error == ErrorCode.TIMEOUT or (error == ErrorCode.STALE and (self.retrying_timeout or discard_reason)):
                 if grasp_paused:
                     # Keep reading the gripper while the next session handshake waits.
                     self._discard_request(request)
@@ -300,9 +313,9 @@ class RemoteChunkRunner:
                 error,
             )
             raise
-        if obsolete_for_grasp:
+        if discard_reason:
             self._discard_request(request)
-            self._trace_request(request, "request_discarded", reason="grasp_replan")
+            self._trace_request(request, "request_discarded", reason=discard_reason)
             return
         if self.done_threshold is None:
             self._accept_chunk(request, result)
@@ -350,7 +363,7 @@ class RemoteChunkRunner:
         if self.future is not None and self.future.done():
             self._consume_reply(grasp_paused=grasp_paused)
         self._discard_expired_actions()
-        if self.draining or self._deferred_reconnect is not None:
+        if grasp_paused or self.draining:
             return
         if (
             self.future is None
@@ -461,18 +474,12 @@ class RemoteChunkRunner:
         discarded = len(snapshot.provenance)
         self.actions_cleared_for_grasp += discarded
         self._transition = None
+        self._awaiting_grasp_chunk = reason == "grasp_closed"
         self.draining = False
         self.done_probability = None
         self.empty_since = None
         self.trace_event("grasp_replan", reason=reason, discarded_steps=discarded,
                          observation_after_s=self._grasp_observation_after)
-
-    def resume_after_grasp(self):
-        queued = self.runtime.queue.qsize()
-        steps = min(self.chunk_blend_steps, queued) if queued > 1 else 0
-        self._transition = _ChunkTransition(steps, previous=None) if steps else None
-        self.trace_event("grasp_playback_resumed", after_action_index=self.actions_popped,
-                         queue_steps=queued, tcp_blend_steps=steps, **(self.last_action_trace or {}))
 
     def pop_action(self):
         self._discard_expired_actions()
@@ -529,7 +536,7 @@ class RemoteChunkRunner:
         if transition.index >= transition.steps:
             self._transition = None
         if transition.steps == 1:
-            weight = 0.5
+            weight = 0.0 if transition.from_grasp else 0.5
         else:
             progress = index / (transition.steps - 1)
             weight = progress * progress * (3.0 - 2.0 * progress)

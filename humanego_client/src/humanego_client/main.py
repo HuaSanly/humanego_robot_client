@@ -168,6 +168,7 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
             return None
         camera_at = frame["captured_at"]
         feedback_at = feedback_captured_at
+        # The replan cutoff must be met by both the image and the robot state.
         captured_at = min(camera_at, feedback_at)
         selected_at = time.monotonic()
         last_observation_frame_at = camera_at
@@ -262,6 +263,7 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                     previous_joints = None
                     last_tcp = T_base_from_hand
                     last_tcp_source = "measured_tcp_after_grasp"
+                    runner.replan_after_grasp("grasp_closed")
             elif time.monotonic() < settle_deadline and not runner.timed_out():
                 reference = grasp_pause.T_base_from_rotation_reference
                 rotation_error = rotation_distance_rad(T_base_from_hand, reference)
@@ -312,8 +314,6 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                             **source_trace,
                         )
             runner.request_if_needed(sample_observation, grasp_paused=grasp_pause is not None)
-            if grasp_pause is None:
-                runner.resume_after_grasp()
             runner.log_queue_summary(grasp_paused=grasp_pause is not None)
             continue
         safety.update_camera_transform(T_rectified_optical_from_base)
@@ -341,7 +341,10 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
                 )
                 target_hand = transition_target
                 level_reference = None
-                if leveling is not None:
+                # Preserve the measured pose on the first step of a post-grasp blend.
+                if leveling is not None and not (
+                    last_tcp_source == "measured_tcp_after_grasp" and step.blend_weight == 0.0
+                ):
                     preview_close = False
                     if not last_grasp and raw_grasp < grasp_close_threshold:
                         upcoming = runner.upcoming_grasps(GRASP_PREVIEW_STEPS)
