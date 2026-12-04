@@ -33,10 +33,10 @@
    ```bash
    ./scripts/start_hand_eye_calib.sh solve --right-session runs/right --left-session runs/left --output-dir runs/calib
    ```
-5. 验证求解结果。
+5. 验证求解结果（不加 `--hand-eye` 时默认验证当前生效外参）。
 
    ```bash
-   ./scripts/start_hand_eye_calib.sh verify --camera-source direct --hand-eye runs/calib/hand_eye_solved.yaml
+   ./scripts/verify_hand_eye.sh --camera-source direct --hand-eye runs/calib/hand_eye_solved.yaml
    ```
 6. 验证通过后应用外参。
 

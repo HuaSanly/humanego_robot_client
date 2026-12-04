@@ -42,6 +42,12 @@
 ./scripts/start_hand_eye_calib.sh board
 ```
 
+验证当前生效的手眼外参（可附加 `--hand-eye <路径>` 或 `--camera-source teleop_ros`）：
+
+```bash
+./scripts/verify_hand_eye.sh
+```
+
 设置头部俯仰角度（单位：度，默认 `30`）：
 
 ```bash
