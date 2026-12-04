@@ -82,6 +82,10 @@ class TeleopStereoCalibration:
         translation = np.linalg.solve(right_intrinsics.matrix, P2[:, 3])
         if not np.isfinite(translation).all():
             raise ValueError("teleop stereo translation must be finite")
+        # teleop_robot_bridge calibration_stereo.yaml stores P2[:, 3] in px*mm
+        # (baseline ~59.76 mm -> |t| ~ 59.76); normalize mm to meters.
+        if float(np.linalg.norm(translation)) > 1.0:
+            translation = translation / 1000.0
         return cls(P1, P2, rotation, pose(np.eye(3), translation), reference_size)
 
     def scaled(self, size):
