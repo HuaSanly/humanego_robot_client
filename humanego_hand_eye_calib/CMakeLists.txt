@@ -12,7 +12,8 @@ install(DIRECTORY config launch src DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATI
   PATTERN "__pycache__" EXCLUDE
 )
 install(FILES README.md DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
-install(FILES scripts/_bootstrap.py scripts/_run_conda.sh
+install(PROGRAMS start_calib.sh DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
+install(FILES scripts/_bootstrap.py
   DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/scripts
 )
 install(PROGRAMS
@@ -20,9 +21,5 @@ install(PROGRAMS
   scripts/collect_samples.py
   scripts/solve_hand_eye.py
   scripts/verify_hand_eye.py
-  scripts/run_generate_board.sh
-  scripts/run_collect.sh
-  scripts/run_solve.sh
-  scripts/run_verify.sh
   DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/scripts
 )

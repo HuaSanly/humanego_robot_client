@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -eo pipefail
 
 if [[ -f /opt/ros/noetic/setup.bash ]]; then
   # shellcheck disable=SC1091
@@ -10,4 +10,4 @@ else
 fi
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-exec python3 "${script_dir}/move_head_down_10deg.py" "$@"
+exec python3 "${script_dir}/move_head.py" "$@"

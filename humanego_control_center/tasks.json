@@ -84,8 +84,8 @@
       "startup_delay_sec": 2.0,
       "control_modes": ["record_only", "execute"],
       "default_control_mode": "record_only",
-      "command": "cd \"$TELEOP_HOME/ROS/ego_ws/src/humanego_client\" && exec stdbuf -oL -eL ./launch/humanego_client.sh",
-      "cleanup_patterns": ["humanego_client.main", "launch/humanego_client.sh"]
+      "command": "cd \"$TELEOP_HOME/ROS/ego_ws/src/humanego_client\" && exec stdbuf -oL -eL ./start_client.sh",
+      "cleanup_patterns": ["humanego_client.main", "start_client.sh"]
     }
   ]
 }

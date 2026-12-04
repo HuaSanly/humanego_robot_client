@@ -150,6 +150,4 @@ def cli(description, *, camera=False):
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     if camera:
         parser.add_argument("--camera-source", choices=("direct", "ros", "teleop_ros"))
-        parser.add_argument("--left-intrinsics-yaml", type=Path)
-        parser.add_argument("--teleop-calib-yaml", type=Path)
     return parser

@@ -64,8 +64,8 @@ def collect(args, settings, client, output):
     board = CalibrationBoard(settings["board"])
     kinematics = RobotKinematics(client["robot"], (args.arm,))
     with ExitStack() as resources:
-        camera, source = open_camera(settings["camera"], client, args.config,
-                                     args.camera_source, args.left_intrinsics_yaml, args.teleop_calib_yaml)
+        camera, source = open_camera(settings["camera"], client, args.config, args.camera_source,
+                                     intrinsics_override=None, teleop_calib_override=None)
         resources.callback(camera.close)
         monitor = FeedbackMonitor(client["ipc"], collection, (args.arm,))
         resources.callback(monitor.close)

@@ -60,6 +60,7 @@ def _save_home(output, frame, pose, joints, ik):
     snippet = f"# Measured in {frame}  {_pose_text(pose)}\n" + yaml.safe_dump(
         {"initial_pose": None, "home_joint_positions_rad": joint_targets}, sort_keys=False,
     )
+    output.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=output.parent, delete=False) as stream:
         temporary = Path(stream.name)
         try:
@@ -216,17 +217,16 @@ def _jog_and_record(config, record_dir, jog_args):
     print(f"Saved {frame_count} observations in {record_dir}")
 
 
-def jog_home_pose(config, *, record_dir=None):
+def jog_home_pose(config, *, output_path: Path, record_dir=None):
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        raise SystemExit("--jog-home-pose requires an interactive terminal")
+        raise SystemExit("--jog requires an interactive terminal")
     robot = config["robot"]
     frame = robot["base_frame"]
     hand = right_hand_transform(robot)
     ik = RightArmIK(robot["urdf_path"], frame, robot["right_ee_frame"], robot["active_joint_names"])
     ipc = config["ipc"]
     bridge = RosBridgeClient(ipc["endpoint"], int(ipc["timeout_ms"]))
-    jog_args = (bridge, ik, hand, frame, config["control"], float(ipc["max_state_age_s"]),
-                Path.cwd() / "home_pose.yaml")
+    jog_args = (bridge, ik, hand, frame, config["control"], float(ipc["max_state_age_s"]), output_path)
     try:
         if record_dir is None:
             curses.wrapper(_run_keys, *jog_args)

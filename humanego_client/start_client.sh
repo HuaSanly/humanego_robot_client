@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if ! command -v conda >/dev/null 2>&1; then
   for conda_sh in \
     "${HOME}/miniconda3/etc/profile.d/conda.sh" \
@@ -34,5 +34,5 @@ if [[ ! -r "${CONDA_BASE}/etc/profile.d/conda.sh" ]]; then
 fi
 source "${CONDA_BASE}/etc/profile.d/conda.sh"
 conda activate humanego
-export PYTHONPATH="$(cd "$(dirname "$0")/../src" && pwd)"
-exec python -m humanego_client.main --config "${ROOT}/config/client.yaml" "$@"
+export PYTHONPATH="${ROOT}/src"
+exec python -m humanego_client.main "$@"

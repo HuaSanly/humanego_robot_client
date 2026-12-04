@@ -60,6 +60,7 @@ compile_commands.json
 tmp/
 temp/
 logs/
+home_pose.yaml
 
 # 控制器运行时文件
 .controller.pid

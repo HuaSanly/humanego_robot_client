@@ -9,6 +9,7 @@ Damiao feedback is optional. Waist command slots remain at the fixed zero pose.
 
 from __future__ import annotations
 
+import argparse
 import math
 import os
 import sys
@@ -21,23 +22,16 @@ import rospy
 from sensor_msgs.msg import JointState
 
 
-COMMAND_TOPIC = os.environ.get("HEAD_COMMAND_TOPIC", "/command_joint_states")
-DAMIAO_TOPIC = os.environ.get(
-    "HEAD_DAMIAO_FEEDBACK_TOPIC", "/feedback_damiao_joint_states"
-)
-FEETECH_TOPIC = os.environ.get(
-    "HEAD_FEETECH_FEEDBACK_TOPIC", "/feedback_feetech_joint_states"
-)
-DRY_RUN = os.environ.get("HEAD_DRY_RUN", "0").lower() in {"1", "true", "yes"}
-HEAD_TARGET_DEG = float(os.environ.get("HEAD_TARGET_DEG", "30.0"))
+COMMAND_TOPIC = "/command_joint_states"
+DAMIAO_TOPIC = "/feedback_damiao_joint_states"
+FEETECH_TOPIC = "/feedback_feetech_joint_states"
 
-FEEDBACK_WAIT_S = float(os.environ.get("HEAD_FEEDBACK_WAIT_S", "5.0"))
-FEEDBACK_MAX_AGE_S = float(os.environ.get("HEAD_FEEDBACK_MAX_AGE_S", "0.5"))
-SETTLE_TIMEOUT_S = float(os.environ.get("HEAD_SETTLE_TIMEOUT_S", "12.0"))
+FEEDBACK_WAIT_S = 5.0
+FEEDBACK_MAX_AGE_S = 0.5
+SETTLE_TIMEOUT_S = 12.0
 PUBLISH_HZ = 10.0
 SETTLE_TOLERANCE_RAD = 0.02
 SETTLE_SAMPLES = 8
-HEAD03_TARGET_RAD = math.radians(HEAD_TARGET_DEG)
 HEAD03_LIMITS = (-1.0, 1.0)
 WAIST_ZERO_POSITION = [0.0, 0.0, 0.0]
 
@@ -77,7 +71,7 @@ class FeedbackBuffer:
         if len(message.position) < required:
             rospy.logwarn_throttle(
                 2.0,
-                "[move_head_down_10deg] %s feedback has %d positions; need %d",
+                "[move_head] %s feedback has %d positions; need %d",
                 source,
                 len(message.position),
                 required,
@@ -86,7 +80,7 @@ class FeedbackBuffer:
         if not all(math.isfinite(value) for value in values):
             rospy.logwarn_throttle(
                 2.0,
-                "[move_head_down_10deg] %s feedback contains NaN or Inf",
+                "[move_head] %s feedback contains NaN or Inf",
                 source,
             )
             return
@@ -141,42 +135,42 @@ def topic_has_publisher(topic: str) -> bool:
 
 
 def main() -> int:
-    if FEEDBACK_WAIT_S <= 0 or FEEDBACK_MAX_AGE_S <= 0 or SETTLE_TIMEOUT_S <= 0:
-        raise ValueError("feedback and settle timeouts must be positive")
-    if not math.isfinite(HEAD_TARGET_DEG):
-        raise ValueError("HEAD_TARGET_DEG must be finite")
+    parser = argparse.ArgumentParser(description="Move Head03 to an absolute downward angle.")
+    parser.add_argument(
+        "deg", type=float, nargs="?", default=os.environ.get("HEAD_TARGET_DEG", "30.0"),
+        help="target angle in degrees (default: HEAD_TARGET_DEG or 30.0)",
+    )
+    target_deg = parser.parse_args(rospy.myargv()[1:]).deg
+    if not math.isfinite(target_deg):
+        raise ValueError("Head03 target must be finite")
+    target_rad = math.radians(target_deg)
     lower, upper = HEAD03_LIMITS
-    if not lower <= HEAD03_TARGET_RAD <= upper:
+    if not lower <= target_rad <= upper:
         raise ValueError("Head03 target is outside the configured URDF limits")
 
-    rospy.init_node("move_head_down_10deg", anonymous=False)
+    rospy.init_node("move_head", anonymous=False)
     buffer = FeedbackBuffer()
     if not topic_has_publisher(FEETECH_TOPIC):
         raise RuntimeError(
             f"required Feetech feedback publisher is absent: {FEETECH_TOPIC}"
         )
     rospy.Subscriber(FEETECH_TOPIC, JointState, buffer.callback, ("feetech", 10), queue_size=10)
-    if DAMIAO_TOPIC:
-        rospy.Subscriber(DAMIAO_TOPIC, JointState, buffer.callback, ("damiao", 8), queue_size=10)
+    rospy.Subscriber(DAMIAO_TOPIC, JointState, buffer.callback, ("damiao", 8), queue_size=10)
     rospy.loginfo(
-        "[move_head_down_10deg] absolute target Head03=%.6f rad (%.3f deg)",
-        HEAD03_TARGET_RAD,
-        HEAD_TARGET_DEG,
+        "[move_head] absolute target Head03=%.6f rad (%.3f deg)",
+        target_rad,
+        target_deg,
     )
 
     values = buffer.wait_for_snapshot(FEEDBACK_WAIT_S, FEEDBACK_MAX_AGE_S)
     current_head03 = values["feetech"][1]
 
     rospy.loginfo(
-        "[move_head_down_10deg] Head03 %.6f -> %.6f rad (%.3f deg); preserving other feedback values",
+        "[move_head] Head03 %.6f -> %.6f rad (%.3f deg); preserving other feedback values",
         current_head03,
-        HEAD03_TARGET_RAD,
-        HEAD_TARGET_DEG,
+        target_rad,
+        target_deg,
     )
-    if DRY_RUN:
-        command = build_command(values, HEAD03_TARGET_RAD)
-        rospy.loginfo("[move_head_down_10deg] dry run command=%s", command)
-        return 0
 
     publisher = rospy.Publisher(COMMAND_TOPIC, JointState, queue_size=10)
     rate = rospy.Rate(PUBLISH_HZ)
@@ -185,29 +179,29 @@ def main() -> int:
 
     while not rospy.is_shutdown() and time.monotonic() < deadline:
         values = buffer.snapshot(FEEDBACK_MAX_AGE_S)
-        command = build_command(values, HEAD03_TARGET_RAD)
+        command = build_command(values, target_rad)
         message = JointState()
         message.header.stamp = rospy.Time.now()
         message.name = list(COMMAND_NAMES)
         message.position = command
         publisher.publish(message)
 
-        error = abs(values["feetech"][1] - HEAD03_TARGET_RAD)
+        error = abs(values["feetech"][1] - target_rad)
         consecutive = consecutive + 1 if error <= SETTLE_TOLERANCE_RAD else 0
         rospy.loginfo_throttle(
             1.0,
-            "[move_head_down_10deg] Head03 feedback=%.6f target=%.6f error=%.6f",
+            "[move_head] Head03 feedback=%.6f target=%.6f error=%.6f",
             values["feetech"][1],
-            HEAD03_TARGET_RAD,
+            target_rad,
             error,
         )
         if consecutive >= SETTLE_SAMPLES:
-            rospy.loginfo("[move_head_down_10deg] Head03 reached target")
+            rospy.loginfo("[move_head] Head03 reached target")
             return 0
         rate.sleep()
 
     raise TimeoutError(
-        f"Head03 did not reach {HEAD_TARGET_DEG:.3f} degrees before the timeout"
+        f"Head03 did not reach {target_deg:.3f} degrees before the timeout"
     )
 
 
@@ -216,7 +210,7 @@ if __name__ == "__main__":
         sys.exit(main())
     except (Exception, rospy.ROSInterruptException) as error:
         if rospy.core.is_initialized():
-            rospy.logfatal("[move_head_down_10deg] %s", error)
+            rospy.logfatal("[move_head] %s", error)
         else:
-            print(f"[move_head_down_10deg] {error}", file=sys.stderr)
+            print(f"[move_head] {error}", file=sys.stderr)
         sys.exit(1)

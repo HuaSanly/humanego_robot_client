@@ -7,13 +7,12 @@ from pathlib import Path
 import time
 
 import numpy as np
-import yaml
 
 from .action_safety import ActionSafety, MotionLimitError
 from .camera import BufferedStereoCamera
 from .cli import apply_control_mode, parse_args
 from .config import load_calibrations, load_config, load_yaml, require_finite_matrix, right_hand_transform
-from .episode import EpisodeConfig, capture_home_pose, initialize_arms, move_arms, wait_for_stable_feedback
+from .episode import EpisodeConfig, initialize_arms, move_arms, wait_for_stable_feedback
 from .grasp_leveling import (
     GRASP_HOLD_TIMEOUT_S,
     GRASP_LEVELING_STEPS,
@@ -550,8 +549,8 @@ def _play_episode(runner, safety, config, camera, bridge, ik, camera_fk,
     return "timeout"
 
 
-def run(config_path: str, control_mode: str | None = None, *, trace_dir=None):
-    trace = RunTrace(DEFAULT_LOG_DIR if trace_dir is None else trace_dir)
+def run(config_path: str | Path, control_mode: str | None = None):
+    trace = RunTrace(DEFAULT_LOG_DIR)
     try:
         config, _ = load_config(config_path)
         apply_control_mode(config, control_mode)
@@ -780,32 +779,22 @@ def _run(config, *, trace=None):
 def main():
     args = parse_args()
     console = logging.StreamHandler()
-    console.setLevel(args.log_level)
+    console.setLevel(logging.INFO)
     logging.basicConfig(
         level=logging.INFO,
         format=LOG_FORMAT,
         handlers=[console],
         force=True,
     )
-    LOG.setLevel(args.log_level)
-    if args.jog_home_pose:
+    if args.jog:
         from .jog_home import jog_home_pose
 
-        config, _ = load_config(args.config)
+        config, config_root = load_config(args.config)
         apply_control_mode(config, args.control_mode)
-        jog_home_pose(config, record_dir=args.record_dir)
+        output_path = config_root / "home_pose.yaml"
+        jog_home_pose(config, output_path=output_path, record_dir=args.record_dir)
         return
-    if args.capture_home_pose:
-        config, _ = load_config(args.config)
-        ipc = config["ipc"]
-        bridge = RosBridgeClient(ipc["endpoint"], int(ipc["timeout_ms"]))
-        try:
-            angles = capture_home_pose(bridge, config["robot"]["active_joint_names"], float(ipc["max_state_age_s"]))
-        finally:
-            bridge.close()
-        print(yaml.safe_dump({"home_joint_positions_rad": angles}, sort_keys=False), end="")
-        return
-    run(args.config, args.control_mode, trace_dir=args.trace_dir)
+    run(args.config, args.control_mode)
 
 
 if __name__ == "__main__":
