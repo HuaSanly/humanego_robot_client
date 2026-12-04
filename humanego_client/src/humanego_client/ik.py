@@ -290,12 +290,11 @@ class ArmIK:
         if not np.isfinite(current_angles).all() or math.isnan(max_delta_rad) or max_delta_rad < 0:
             raise ValueError("TCP IK requires finite joint feedback and a nonnegative joint delta limit")
         urdf_lower, urdf_upper = np.array([self.joint_limits[name] for name in self.active_joint_names]).T
-        lower = np.maximum(urdf_lower, current_angles - max_delta_rad)
-        upper = np.minimum(urdf_upper, current_angles + max_delta_rad)
-        if np.any(lower > upper):
-            raise ValueError("TCP IK joint bounds are empty")
-
-        seed = np.clip(current_angles, lower, upper)
+        if np.any(urdf_lower > urdf_upper):
+            raise ValueError("TCP IK URDF joint limits are invalid")
+        seed = np.clip(current_angles, urdf_lower, urdf_upper)
+        lower = np.maximum(urdf_lower, seed - max_delta_rad)
+        upper = np.minimum(urdf_upper, seed + max_delta_rad)
         free = lower < upper
         full_seed = self._seed(current)
         target_rotation_transpose = target[:3, :3].T
