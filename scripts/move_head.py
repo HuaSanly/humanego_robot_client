@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Move Head03 to an absolute downward camera angle.
+"""Move Head02 (yaw) and Head03 (pitch) to absolute target angles.
 
 The motor driver consumes a fixed 21-position JointState layout.  This script
 reads available arm/head feedback and rebuilds that layout on every publish
-so only command position 12 (Head03) is changed. Feetech feedback is required;
-Damiao feedback is optional. Waist command slots remain at the fixed zero pose.
+so only command positions 11 (Head02) and 12 (Head03) are changed. Feetech
+feedback is required; Damiao feedback is optional. Waist command slots remain
+at the fixed zero pose.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ SETTLE_TIMEOUT_S = 12.0
 PUBLISH_HZ = 10.0
 SETTLE_TOLERANCE_RAD = 0.02
 SETTLE_SAMPLES = 8
+HEAD02_LIMITS = (-1.23, 1.57)
 HEAD03_LIMITS = (-1.0, 1.0)
 WAIST_ZERO_POSITION = [0.0, 0.0, 0.0]
 
@@ -116,12 +118,17 @@ class FeedbackBuffer:
         raise TimeoutError(last_error)
 
 
-def build_command(values: Dict[str, List[float]], head03_target: float) -> List[float]:
+def build_command(
+    values: Dict[str, List[float]], head02_target: float, head03_target: float
+) -> List[float]:
     command = WAIST_ZERO_POSITION + values["damiao"] + values["feetech"]
     if len(command) != len(COMMAND_NAMES):
         raise RuntimeError(f"feedback command layout has {len(command)} values; need 21")
+    if not math.isfinite(head02_target):
+        raise RuntimeError("Head02 target is not finite")
     if not math.isfinite(head03_target):
         raise RuntimeError("Head03 target is not finite")
+    command[11] = head02_target
     command[12] = head03_target
     return command
 
@@ -135,17 +142,29 @@ def topic_has_publisher(topic: str) -> bool:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Move Head03 to an absolute downward angle.")
+    parser = argparse.ArgumentParser(
+        description="Move Head02 (yaw) and Head03 (pitch) to absolute camera angles."
+    )
     parser.add_argument(
         "deg", type=float, nargs="?", default=os.environ.get("HEAD_TARGET_DEG", "30.0"),
-        help="target angle in degrees (default: HEAD_TARGET_DEG or 30.0)",
+        help="Head03 downward pitch target in degrees (default: HEAD_TARGET_DEG or 30.0)",
     )
-    target_deg = parser.parse_args(rospy.myargv()[1:]).deg
-    if not math.isfinite(target_deg):
+    parser.add_argument(
+        "--yaw-deg", type=float, default=os.environ.get("HEAD_YAW_DEG", "0.0"),
+        help="Head02 yaw target in degrees (default: HEAD_YAW_DEG or 0.0, centered forward)",
+    )
+    parsed = parser.parse_args(rospy.myargv()[1:])
+    pitch_deg = parsed.deg
+    yaw_deg = parsed.yaw_deg
+    if not math.isfinite(yaw_deg):
+        raise ValueError("Head02 target must be finite")
+    if not math.isfinite(pitch_deg):
         raise ValueError("Head03 target must be finite")
-    target_rad = math.radians(target_deg)
-    lower, upper = HEAD03_LIMITS
-    if not lower <= target_rad <= upper:
+    head02_target_rad = math.radians(yaw_deg)
+    head03_target_rad = math.radians(pitch_deg)
+    if not HEAD02_LIMITS[0] <= head02_target_rad <= HEAD02_LIMITS[1]:
+        raise ValueError("Head02 target is outside the configured URDF limits")
+    if not HEAD03_LIMITS[0] <= head03_target_rad <= HEAD03_LIMITS[1]:
         raise ValueError("Head03 target is outside the configured URDF limits")
 
     rospy.init_node("move_head", anonymous=False)
@@ -157,19 +176,26 @@ def main() -> int:
     rospy.Subscriber(FEETECH_TOPIC, JointState, buffer.callback, ("feetech", 10), queue_size=10)
     rospy.Subscriber(DAMIAO_TOPIC, JointState, buffer.callback, ("damiao", 8), queue_size=10)
     rospy.loginfo(
-        "[move_head] absolute target Head03=%.6f rad (%.3f deg)",
-        target_rad,
-        target_deg,
+        "[move_head] absolute target Head02=%.6f rad (%.3f deg), Head03=%.6f rad (%.3f deg)",
+        head02_target_rad,
+        yaw_deg,
+        head03_target_rad,
+        pitch_deg,
     )
 
     values = buffer.wait_for_snapshot(FEEDBACK_WAIT_S, FEEDBACK_MAX_AGE_S)
+    current_head02 = values["feetech"][0]
     current_head03 = values["feetech"][1]
 
     rospy.loginfo(
-        "[move_head] Head03 %.6f -> %.6f rad (%.3f deg); preserving other feedback values",
+        "[move_head] Head02 %.6f -> %.6f rad (%.3f deg), Head03 %.6f -> %.6f rad (%.3f deg); "
+        "preserving other feedback values",
+        current_head02,
+        head02_target_rad,
+        yaw_deg,
         current_head03,
-        target_rad,
-        target_deg,
+        head03_target_rad,
+        pitch_deg,
     )
 
     publisher = rospy.Publisher(COMMAND_TOPIC, JointState, queue_size=10)
@@ -179,29 +205,34 @@ def main() -> int:
 
     while not rospy.is_shutdown() and time.monotonic() < deadline:
         values = buffer.snapshot(FEEDBACK_MAX_AGE_S)
-        command = build_command(values, target_rad)
+        command = build_command(values, head02_target_rad, head03_target_rad)
         message = JointState()
         message.header.stamp = rospy.Time.now()
         message.name = list(COMMAND_NAMES)
         message.position = command
         publisher.publish(message)
 
-        error = abs(values["feetech"][1] - target_rad)
-        consecutive = consecutive + 1 if error <= SETTLE_TOLERANCE_RAD else 0
+        err02 = abs(values["feetech"][0] - head02_target_rad)
+        err03 = abs(values["feetech"][1] - head03_target_rad)
+        settled = err02 <= SETTLE_TOLERANCE_RAD and err03 <= SETTLE_TOLERANCE_RAD
+        consecutive = consecutive + 1 if settled else 0
         rospy.loginfo_throttle(
             1.0,
-            "[move_head] Head03 feedback=%.6f target=%.6f error=%.6f",
+            "[move_head] Head02 fb=%.6f tgt=%.6f err=%.6f | Head03 fb=%.6f tgt=%.6f err=%.6f",
+            values["feetech"][0],
+            head02_target_rad,
+            err02,
             values["feetech"][1],
-            target_rad,
-            error,
+            head03_target_rad,
+            err03,
         )
         if consecutive >= SETTLE_SAMPLES:
-            rospy.loginfo("[move_head] Head03 reached target")
+            rospy.loginfo("[move_head] Head02 and Head03 reached target")
             return 0
         rate.sleep()
 
     raise TimeoutError(
-        f"Head03 did not reach {target_deg:.3f} degrees before the timeout"
+        f"Head did not reach Head02={yaw_deg:.3f} deg, Head03={pitch_deg:.3f} deg before the timeout"
     )
 
 
