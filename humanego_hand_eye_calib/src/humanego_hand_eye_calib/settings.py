@@ -21,6 +21,7 @@ ARM_FRAMES = {
 }
 BASE_FRAME = "base_link"
 CAMERA_FRAME = "EYEL_Link"
+SUPPORTED_CAMERA_FRAMES = (BASE_FRAME, CAMERA_FRAME)
 TRANSFORM_KEY = "T_optical_from_urdf_camera"
 NOMINAL_TRANSFORM = [[0., -1., 0., 0.], [0., 0., -1., 0.],
                      [1., 0., 0., 0.], [0., 0., 0., 1.]]
@@ -89,27 +90,47 @@ def client_config(settings):
     return client
 
 
-def parse_hand_eye(document):
+def configured_camera_frame(settings, override=None):
+    frame = override or settings.get("camera_frame") or BASE_FRAME
+    if frame not in SUPPORTED_CAMERA_FRAMES:
+        raise ValueError(f"camera_frame must be one of {SUPPORTED_CAMERA_FRAMES}, got {frame!r}")
+    return frame
+
+
+def hand_eye_camera_frame(document):
+    frame = document.get("urdf_camera_frame")
+    if frame not in SUPPORTED_CAMERA_FRAMES:
+        raise ValueError(f"hand-eye urdf_camera_frame must be one of {SUPPORTED_CAMERA_FRAMES}, got {frame!r}")
+    return frame
+
+
+def parse_hand_eye(document, *, expected_camera_frame=None):
     import_client()
     from humanego_client.transforms import validate_transform
 
-    if document.get("base_frame") != BASE_FRAME or document.get("urdf_camera_frame") != CAMERA_FRAME:
-        raise ValueError(f"hand-eye frames must be {BASE_FRAME} and {CAMERA_FRAME}")
+    if document.get("base_frame") != BASE_FRAME:
+        raise ValueError(f"hand-eye base_frame must be {BASE_FRAME}")
+    frame = hand_eye_camera_frame(document)
+    if expected_camera_frame is not None and frame != expected_camera_frame:
+        raise ValueError(f"hand-eye urdf_camera_frame must be {expected_camera_frame}, got {frame}")
     transform = validate_transform(document[TRANSFORM_KEY], TRANSFORM_KEY)
     if not np.allclose(transform[3], [0, 0, 0, 1], atol=1e-6):
         raise ValueError(f"{TRANSFORM_KEY} has an invalid homogeneous row")
     return transform
 
 
-def nominal_hand_eye(settings, client):
+def nominal_hand_eye(settings, client, *, camera_frame=CAMERA_FRAME):
     path = settings.get("nominal_hand_eye_yaml")
     if path:
-        return parse_hand_eye(load_yaml(path)), str(path)
+        document = load_yaml(path)
+        return parse_hand_eye(document, expected_camera_frame=camera_frame), str(path)
+    if camera_frame == BASE_FRAME:
+        return None, "none (fixed-head base_link mode)"
     path = client["calibration_dir"] / "hand_eye.yaml"
     if path.is_file():
         document = load_yaml(path)
-        if document.get("source") == "urdf_camera_link_axes":
-            return parse_hand_eye(document), str(path)
+        if document.get("source") == "urdf_camera_link_axes" and document.get("urdf_camera_frame") == camera_frame:
+            return parse_hand_eye(document, expected_camera_frame=camera_frame), str(path)
     return np.asarray(NOMINAL_TRANSFORM), "humanego_urdf_camera_link_axes"
 
 
@@ -145,9 +166,11 @@ def atomic_write(path, payload):
             temporary.unlink()
 
 
-def cli(description, *, camera=False):
+def cli(description, *, camera=False, camera_frame=False):
     parser = ArgumentParser(description=description)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     if camera:
         parser.add_argument("--camera-source", choices=("direct", "ros", "teleop_ros"))
+    if camera_frame:
+        parser.add_argument("--camera-frame", choices=SUPPORTED_CAMERA_FRAMES)
     return parser

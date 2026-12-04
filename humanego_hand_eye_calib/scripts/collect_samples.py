@@ -15,10 +15,11 @@ from humanego_hand_eye_calib.board import CalibrationBoard
 from humanego_hand_eye_calib.camera_source import open_camera
 from humanego_hand_eye_calib.geometry import pose_delta
 from humanego_hand_eye_calib.gui import hud, open_window, show, stereo_preview
-from humanego_hand_eye_calib.kinematics import FeedbackMonitor, RobotKinematics
+from humanego_hand_eye_calib.kinematics import FeedbackMonitor, HEAD_JOINTS, RobotKinematics
 from humanego_hand_eye_calib.session import SessionWriter, read_session
 from humanego_hand_eye_calib.settings import (
-    DEFAULT_DATA, cli, client_config, integer, load_settings, nominal_hand_eye, positive, reprojection_limit,
+    BASE_FRAME, CAMERA_FRAME, DEFAULT_DATA, cli, client_config, configured_camera_frame, integer,
+    load_settings, nominal_hand_eye, positive, reprojection_limit,
 )
 
 
@@ -41,17 +42,34 @@ def diversity(poses, writer, translation_mm, rotation_deg):
 def print_preview(writer, settings, client):
     from humanego_hand_eye_calib.solver import solve
 
-    nominal, _ = nominal_hand_eye(settings, client)
+    camera_frame = writer.document["urdf_camera_frame"]
+    nominal, _ = nominal_hand_eye(settings, client, camera_frame=camera_frame)
     preview_collection = dict(settings["collection"])
     preview_collection["min_samples"] = min(6, integer(preview_collection["min_samples"], "collection.min_samples", 3))
     result = solve([read_session(writer.path)], preview_collection, settings["solver"], nominal)
     arm = result["arms"][writer.document["arm"]]
-    print(f"Preview: {arm['selected_method']} | {arm['reproj_rmse_px']:.3f} px | "
+    print(f"Preview ({camera_frame}): {arm['selected_method']} | {arm['reproj_rmse_px']:.3f} px | "
           f"{arm['mean_board_translation_rmse_mm']:.2f} mm | "
           f"{arm['mean_board_rotation_rmse_deg']:.2f} deg")
     print(np.array(result["T_optical_from_urdf_camera"]))
     for warning in result["warnings"]:
         print(f"Warning: {warning}")
+
+
+def head_status(motion, writer, camera_frame):
+    if motion.state is None:
+        return ""
+    joints = motion.state.joints
+    parts = [f"{name.replace('_Joint', '')}={np.degrees(joints[name]):+.1f}d"
+             for name in HEAD_JOINTS if name in joints]
+    text = " ".join(parts)
+    if camera_frame == BASE_FRAME and writer.records:
+        ref = writer.records[0].get("joint_positions_rad") or {}
+        drifts = [abs(np.degrees(joints[name] - ref[name]))
+                  for name in HEAD_JOINTS if name in joints and name in ref]
+        if drifts and max(drifts) > 0.5:
+            text += f"  [WARN head drifted {max(drifts):.1f} deg!]"
+    return text
 
 
 def collect(args, settings, client, output):
@@ -61,13 +79,15 @@ def collect(args, settings, client, output):
     translation_mm = 1000 * positive(collection["min_pose_translation_m"], "collection.min_pose_translation_m")
     rotation_deg = positive(collection["min_pose_rotation_deg"], "collection.min_pose_rotation_deg")
     reference_limit = positive(collection["max_pnp_reproj_px"], "collection.max_pnp_reproj_px")
+    camera_frame = configured_camera_frame(settings, args.camera_frame)
     board = CalibrationBoard(settings["board"])
-    kinematics = RobotKinematics(client["robot"], (args.arm,))
+    kinematics = RobotKinematics(client["robot"], (args.arm,), camera_frame=camera_frame)
     with ExitStack() as resources:
         camera, source = open_camera(settings["camera"], client, args.config, args.camera_source,
                                      intrinsics_override=None, teleop_calib_override=None)
         resources.callback(camera.close)
-        monitor = FeedbackMonitor(client["ipc"], collection, (args.arm,))
+        monitor = FeedbackMonitor(client["ipc"], collection, (args.arm,),
+                                  track_head=(camera_frame == CAMERA_FRAME))
         resources.callback(monitor.close)
         intrinsics = camera.intrinsics
         right_intrinsics = camera.right_intrinsics
@@ -126,9 +146,11 @@ def collect(args, settings, client, output):
                     detection_message = (f"{len(left.corner_ids)} corners   PnP {reproj:.2f}/{limit:.2f} px"
                                          f"   Range {distance:.1f} cm")
             preview = stereo_preview(overlay, right_overlay, settings["camera"]) if camera.is_stereo else overlay
+            head_line = head_status(motion, writer, camera_frame)
+            motion_line = f"{motion.message}   {head_line}" if head_line else motion.message
             hud(preview, [
-                f"{args.arm.upper()}  {len(writer.records)}/{recommended} poses (minimum {min_samples})   {source}",
-                detection_message, motion.message, diversity_message,
+                f"{args.arm.upper()}  {len(writer.records)}/{recommended} poses (min {min_samples})   {source}   frame={camera_frame}",
+                detection_message, motion_line, diversity_message,
                 "Space/s capture | d/Backspace undo | c preview | q/Esc quit", message,
             ])
             key = show(WINDOW, preview)
@@ -179,7 +201,7 @@ def collect(args, settings, client, output):
 
 
 def main():
-    parser = cli("Collect eye-to-hand calibration samples.", camera=True)
+    parser = cli("Collect eye-to-hand calibration samples.", camera=True, camera_frame=True)
     parser.add_argument("--arm", required=True, choices=("right", "left"))
     parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args()

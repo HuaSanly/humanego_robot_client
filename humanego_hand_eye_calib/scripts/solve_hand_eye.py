@@ -51,8 +51,16 @@ def print_report(report):
         delta = report["right_vs_left"]
         print(f"\nRight vs left: {delta['delta_trans_mm']:.3f} mm, {delta['delta_rot_deg']:.3f} deg")
         print(f"Joint fit: {report['joint']['reproj_rmse_px']:.3f} px")
+    print(f"\nCamera frame: {report['urdf_camera_frame']}")
+    if report.get("head_joints"):
+        head_text = ", ".join(
+            f"{name}={info['mean_deg']:+.2f} deg (span {info['span_deg']:.2f} deg)"
+            for name, info in report["head_joints"].items()
+        )
+        print(f"Fixed head joints: {head_text}")
     delta = report["urdf_nominal_delta"]
-    print(f"URDF nominal delta: {delta['delta_trans_mm']:.3f} mm, {delta['delta_rot_deg']:.3f} deg")
+    if delta is not None:
+        print(f"URDF nominal delta: {delta['delta_trans_mm']:.3f} mm, {delta['delta_rot_deg']:.3f} deg")
     print(np.asarray(report[TRANSFORM_KEY]))
     for warning in report["warnings"]:
         print(f"Warning: {warning}")
@@ -102,13 +110,14 @@ def main():
 
     timestamp = datetime.now(timezone.utc)
     stamp = timestamp.strftime("%Y%m%dT%H%M%S_%fZ")
-    nominal, nominal_source = nominal_hand_eye(settings, client)
+    camera_frame = sessions[0].camera_frame
+    nominal, nominal_source = nominal_hand_eye(settings, client, camera_frame=camera_frame)
     report = solve(sessions, settings["collection"], settings["solver"], nominal,
                    drop_outliers=args.drop_outliers)
     report.update({
         "generated_at_utc": timestamp.isoformat(),
         "urdf_nominal_source": nominal_source,
-        "T_optical_from_urdf_camera_nominal": nominal.tolist(),
+        "T_optical_from_urdf_camera_nominal": None if nominal is None else nominal.tolist(),
         "urdf_path": sessions[0].urdf_path,
         "urdf_sha256": sessions[0].urdf_sha256,
     })
@@ -116,6 +125,7 @@ def main():
     metrics = {
         "generated_at_utc": report["generated_at_utc"],
         "urdf_sha256": report["urdf_sha256"],
+        "head_joints": report.get("head_joints"),
         "arms": {side: {"samples": arm["sample_count"], "selected_method": arm["selected_method"],
                         "reproj_rmse_px": arm["reproj_rmse_px"],
                         "board_translation_rmse_mm": arm["mean_board_translation_rmse_mm"],
@@ -129,13 +139,19 @@ def main():
         "source": "humanego_hand_eye_calib_dual_arm" if dual else f"humanego_hand_eye_calib_{sessions[0].arm}",
         "urdf_path": sessions[0].urdf_path,
         "base_frame": BASE_FRAME,
-        "urdf_camera_frame": CAMERA_FRAME,
+        "urdf_camera_frame": camera_frame,
         TRANSFORM_KEY: report[TRANSFORM_KEY],
         "calibration_metrics": metrics,
     }
-    header = "# Maps EYEL_Link into the raw left optical frame. Lengths are in meters.\n# The client applies stereo R1 at runtime.\n"
+    if camera_frame == BASE_FRAME:
+        header = (
+            "# Maps base_link (fixed head) into the raw left optical frame. Lengths are in meters.\n"
+            "# The client skips head FK and applies stereo R1 at runtime.\n"
+        )
+    else:
+        header = "# Maps EYEL_Link into the raw left optical frame. Lengths are in meters.\n# The client applies stereo R1 at runtime.\n"
     payload = (header + yaml.safe_dump(solution, sort_keys=False)).encode("utf-8")
-    parse_hand_eye(yaml.safe_load(payload))
+    parse_hand_eye(yaml.safe_load(payload), expected_camera_frame=camera_frame)
     output = (args.output_dir or (sessions[0].path if single else DEFAULT_DATA / f"{stamp}_dual")).resolve()
     output.mkdir(parents=True, exist_ok=True)
     atomic_write(output / "calibration_report.yaml", yaml.safe_dump(report, sort_keys=False).encode("utf-8"))

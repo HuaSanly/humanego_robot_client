@@ -320,6 +320,16 @@ class URDFFrameFK:
     """Forward kinematics from a robot base to any URDF frame on its chain."""
 
     def __init__(self, urdf_path: str, base_link: str, frame_link: str):
+        root = ET.parse(urdf_path).getroot()
+        if frame_link == base_link:
+            links = {link.get("name") for link in root.findall("link")}
+            if base_link not in links:
+                raise ValueError(f"URDF has no link named {base_link}")
+            self.chain = None
+            self.link_names = [base_link]
+            self.required_joints = set()
+            return
+
         from ikpy.chain import Chain
 
         elements = urdf_chain_elements(urdf_path, base_link, frame_link)
@@ -332,7 +342,6 @@ class URDFFrameFK:
         self.chain.links = self.chain.links[:tip_index + 1]
         self.chain._length = sum(link.length for link in self.chain.links)
         self.link_names = self.link_names[:tip_index + 1]
-        root = ET.parse(urdf_path).getroot()
         joint_types = {joint.get("name"): joint.get("type") for joint in root.findall("joint")}
         chain_joints = {name for name in self.link_names[1:] if name in joint_types}
         self.required_joints = {
@@ -340,6 +349,8 @@ class URDFFrameFK:
         }
 
     def forward(self, joint_values: dict[str, float]) -> np.ndarray:
+        if self.chain is None:
+            return np.eye(4, dtype=np.float64)
         missing = self.required_joints - joint_values.keys()
         if missing:
             raise ValueError("missing FK feedback for: " + ", ".join(sorted(missing)))

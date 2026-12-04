@@ -1,5 +1,9 @@
 # Relative to the package root (one level above this config directory).
 client_config_path: ../humanego_client/config/client.yaml
+# Camera reference frame written to hand_eye.yaml:
+#   base_link: fixed-head eye-to-hand (head stays fixed at move_head.sh default; skips head FK).
+#   EYEL_Link: moving-head mode (transforms through URDF Head02/Head03 FK).
+camera_frame: base_link
 # Optional original URDF hand-eye YAML for the comparison overlay and report.
 nominal_hand_eye_yaml: null
 

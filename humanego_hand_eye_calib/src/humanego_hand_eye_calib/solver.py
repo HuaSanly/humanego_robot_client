@@ -8,7 +8,7 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 from .geometry import depths, pixel_rmse, pose, pose_delta, projection
-from .settings import import_client, integer, pixel_scale, positive, reprojection_limit
+from .settings import BASE_FRAME, import_client, integer, pixel_scale, positive, reprojection_limit
 
 
 HAND_EYE_METHODS = ("TSAI", "PARK", "HORAUD", "ANDREFF", "DANIILIDIS")
@@ -265,6 +265,8 @@ def solve(sessions, collection, settings, nominal, *, drop_outliers=False):
         raise ValueError("provide one session or one session for each arm")
     if len({session.urdf_sha256 for session in sessions}) != 1:
         raise ValueError("both sessions must use the same URDF revision")
+    if len({session.camera_frame for session in sessions}) != 1:
+        raise ValueError("both sessions must use the same urdf_camera_frame")
     minimum = integer(collection["min_samples"], "collection.min_samples", 3)
     primary = str(settings["primary_method"]).upper()
     if primary not in (*HAND_EYE_METHODS, *ROBOT_WORLD_METHODS):
@@ -339,11 +341,37 @@ def solve(sessions, collection, settings, nominal, *, drop_outliers=False):
         joint = {"T_optical_from_urdf_camera": final.tolist(), "refinement": refinement, "arms": joint_arms,
                  "corner_count": corners, "reproj_rmse_px": float(np.sqrt(squared / corners))}
 
-    nominal_delta = _deltas(nominal, final)
-    if nominal_delta["delta_rot_deg"] > rotation_warning:
-        warnings.append(f"Camera rotation differs from URDF nominal by more than {rotation_warning:g} deg")
+    head_joints_summary = None
+    if sessions[0].camera_frame == BASE_FRAME:
+        by_joint = {}
+        for session in retained:
+            for sample in session.samples:
+                if sample.head_joints_rad:
+                    for name, angle in sample.head_joints_rad.items():
+                        by_joint.setdefault(name, []).append(angle)
+        if by_joint:
+            head_joints_summary = {}
+            for name, values in sorted(by_joint.items()):
+                span_deg = float(np.degrees(max(values) - min(values)))
+                head_joints_summary[name] = {
+                    "mean_rad": float(np.mean(values)),
+                    "mean_deg": float(np.degrees(np.mean(values))),
+                    "span_deg": span_deg,
+                }
+                if span_deg > 0.5:
+                    warnings.append(
+                        f"Fixed-head calibration saw {name} move by {span_deg:.2f} deg across retained samples"
+                    )
+
+    nominal_delta = None
+    if nominal is not None:
+        nominal_delta = _deltas(nominal, final)
+        if nominal_delta["delta_rot_deg"] > rotation_warning:
+            warnings.append(f"Camera rotation differs from URDF nominal by more than {rotation_warning:g} deg")
     return {
         "T_optical_from_urdf_camera": final.tolist(),
+        "urdf_camera_frame": sessions[0].camera_frame,
+        "head_joints": head_joints_summary,
         "arms": arms,
         "right_vs_left": independent_delta,
         "joint": joint,

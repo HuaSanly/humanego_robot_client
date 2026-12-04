@@ -32,7 +32,7 @@ class MotionStatus:
 class FeedbackMonitor:
     """Track distinct samples from each motor topic on the image monotonic clock."""
 
-    def __init__(self, ipc, collection, arms):
+    def __init__(self, ipc, collection, arms, *, track_head=True):
         import_client()
         from humanego_client.ik import DAMIAO_JOINTS, FEETECH_JOINTS, LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS
 
@@ -42,7 +42,7 @@ class FeedbackMonitor:
         self.window = positive(collection["stillness_window_s"], "collection.stillness_window_s")
         self.max_velocity = positive(collection["max_joint_velocity_rad_s"], "collection.max_joint_velocity_rad_s")
         arm_joints = {"left": LEFT_ARM_JOINTS, "right": RIGHT_ARM_JOINTS}
-        active = set(HEAD_JOINTS)
+        active = set(HEAD_JOINTS) if track_head else set()
         for arm in arms:
             active.update(arm_joints[arm])
         self.source_joints = {
@@ -108,6 +108,8 @@ class FeedbackMonitor:
             return MotionStatus(None, False, "No motor feedback close to the image timestamp")
 
         for source, names in self.source_joints.items():
+            if not names:
+                continue
             by_stamp = {state.motor_stamps[source]: state for state in history}
             stamps = sorted(by_stamp)
             start = captured_at - self.window
@@ -132,7 +134,7 @@ class FeedbackMonitor:
 
 
 class RobotKinematics:
-    def __init__(self, robot, arms):
+    def __init__(self, robot, arms, *, camera_frame=BASE_FRAME):
         import_client()
         from humanego_client.config import right_hand_transform
         from humanego_client.ik import ArmIK, LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS, URDFFrameFK
@@ -140,8 +142,9 @@ class RobotKinematics:
 
         self.urdf_path = robot["urdf_path"]
         self.urdf_sha256 = hashlib.sha256(Path(self.urdf_path).read_bytes()).hexdigest()
-        self.eyel = URDFFrameFK(self.urdf_path, BASE_FRAME, CAMERA_FRAME)
-        if not set(HEAD_JOINTS).issubset(self.eyel.required_joints):
+        self.camera_frame = camera_frame
+        self.eyel = URDFFrameFK(self.urdf_path, BASE_FRAME, camera_frame)
+        if camera_frame == CAMERA_FRAME and not set(HEAD_JOINTS).issubset(self.eyel.required_joints):
             raise ValueError("EYEL_Link URDF chain must include both moving head joints")
         self.arms = {}
         self.hand_transforms = {}

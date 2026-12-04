@@ -12,7 +12,9 @@ import numpy as np
 
 from .camera_source import Intrinsics, image_size
 from .geometry import depths, pose, validate_rotation
-from .settings import ARM_FRAMES, BASE_FRAME, CAMERA_FRAME, atomic_write, import_client
+from .settings import (
+    ARM_FRAMES, BASE_FRAME, CAMERA_FRAME, SUPPORTED_CAMERA_FRAMES, atomic_write, import_client,
+)
 
 
 RAW_IMAGE_FRAME = "raw_left_optical"
@@ -29,6 +31,7 @@ class Sample:
     image_points: np.ndarray
     right_object_points: np.ndarray | None = None
     right_image_points: np.ndarray | None = None
+    head_joints_rad: dict[str, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -43,6 +46,7 @@ class Session:
     rectification_rotation: np.ndarray = field(default_factory=lambda: np.eye(3))
     right_intrinsics: Intrinsics | None = None
     T_right_from_left: np.ndarray | None = None
+    camera_frame: str = CAMERA_FRAME
 
 
 def _correspondences(record, transform, prefix=""):
@@ -67,8 +71,9 @@ def read_session(path):
     if (document.get("schema_version"), image_frame) not in ((1, RAW_IMAGE_FRAME), (2, TELEOP_IMAGE_FRAME)):
         raise ValueError(f"unsupported session format in {path}")
     arm = document["arm"]
+    camera_frame = document.get("urdf_camera_frame")
     if (arm not in ARM_FRAMES or document["ee_frame"] != ARM_FRAMES[arm]
-            or document["base_frame"] != BASE_FRAME or document["urdf_camera_frame"] != CAMERA_FRAME):
+            or document["base_frame"] != BASE_FRAME or camera_frame not in SUPPORTED_CAMERA_FRAMES):
         raise ValueError(f"unexpected calibration frames in {path}")
     urdf_path, urdf_hash = document["urdf_path"], document["urdf_sha256"]
     if (not isinstance(urdf_path, str) or not urdf_path
@@ -120,9 +125,15 @@ def read_session(path):
                 ids = np.asarray(record["right_corner_ids"])
                 if right_obj is None or ids.shape != (len(right_obj),) or not np.issubdtype(ids.dtype, np.integer):
                     raise ValueError(f"sample {name} has invalid right-eye corner IDs")
-        samples.append(Sample(name, T_eyel_from_ee, T_optical_from_board, obj, img, right_obj, right_img))
+        joints = record.get("joint_positions_rad") or {}
+        head_joints = {
+            name: float(joints[name])
+            for name in ("Head02_Joint", "Head03_Joint")
+            if name in joints and np.isfinite(joints[name])
+        } or None
+        samples.append(Sample(name, T_eyel_from_ee, T_optical_from_board, obj, img, right_obj, right_img, head_joints))
     return Session(path, arm, intrinsics, tuple(samples), urdf_path, urdf_hash, image_frame, rotation,
-                   right_intrinsics, T_right_from_left)
+                   right_intrinsics, T_right_from_left, camera_frame)
 
 
 class SessionWriter:
@@ -136,7 +147,7 @@ class SessionWriter:
             "schema_version": 1,
             "arm": arm,
             "base_frame": BASE_FRAME,
-            "urdf_camera_frame": CAMERA_FRAME,
+            "urdf_camera_frame": kinematics.camera_frame,
             "ee_frame": ARM_FRAMES[arm],
             "urdf_path": kinematics.urdf_path,
             "urdf_sha256": kinematics.urdf_sha256,
