@@ -44,4 +44,4 @@
    ./scripts/start_hand_eye_calib.sh solve --session data/right_direct --drop-outliers --apply
    ```
 
-> 其它可选模式：`board` 生成标定板；`bridge stereo` / `bridge teleop` 启动 ROS 图像桥（对应 `--camera-source ros` / `teleop_ros`）；双臂联合求解使用 `--right-session ... --left-session ...`。
+> 其它可选模式：`board` 生成标定板；`bridge stereo` / `bridge teleop` 启动 ROS 图像桥（对应 `--camera-source ros` / `teleop_ros`）。使用 `--right-session ... --left-session ...` 时默认保存两臂的独立外参，添加 `--joint` 可为两臂保存同一联合解。单臂 `--apply` 会保留另一臂的外参。

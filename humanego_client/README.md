@@ -9,7 +9,9 @@
 - [`config/calibration/stereo.yaml`](config/calibration/stereo.yaml)
 - [`config/calibration/hand_eye.yaml`](config/calibration/hand_eye.yaml)
 
-点动以 TCP 局部坐标系控制（`W/S` 前后、`A/D` 左右、`Q/E` 上下、`J/L/I/K/U/O` 旋转，`X` 退出），默认右臂；按 `Tab` 切换左右臂，按空格开闭当前夹爪，按回车保存当前臂原位（默认写入 `config/home_pose.yaml`，使用 `--config` 时写在所选配置同目录下）。
+`server.arm_mode` 可设为 `single_right`、`single_left` 或 `bimanual`，也可用 `--arm-mode` 覆盖。客户端和服务端须使用同一模式。各臂的运动学和 Home 分别配置在 `robot.arms` 和 `episode.home_joint_positions_rad`，可通过 `control.arms` 覆写各臂控制参数。
+
+点动以 TCP 局部坐标系控制（`W/S` 前后、`A/D` 左右、`Q/E` 上下、`J/L/I/K/U/O` 旋转，`X` 退出）。按 `Tab` 切换左右臂，按空格开闭当前夹爪，按回车保存双臂实测 Home（默认写入 `config/home_pose.yaml`，使用 `--config` 时写在所选配置同目录下）。
 
 ## 启动
 

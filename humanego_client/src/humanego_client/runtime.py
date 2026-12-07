@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 import logging
 from threading import Event, Lock
@@ -15,7 +15,8 @@ from lerobot.policies import QueueSnapshot
 from lerobot.remote_inference.client import RequestCancelled
 from lerobot.remote_inference.protocol import ErrorCode, ProtocolError
 
-from .remote import CHUNK_MERGE, connect_remote
+from .config import ARM_SIDES, configured_sides
+from .remote import ACTION_STEPS, CHUNK_MERGE, connect_remote
 
 
 LOG = logging.getLogger("humanego_client.runtime")
@@ -41,25 +42,39 @@ class _ChunkTransition:
 
 
 class _ObservationChunkRuntime(ChunkRuntime):
+    _joining_request = False
+
     def check_deadlines(self) -> None:
         # The transport times out individual requests. The runner owns the
         # episode deadline and keeps polling for observations between requests.
         pass
 
+    def should_request(self, *, task_version=None):
+        if self._joining_request:
+            # The other arm needs a refill. This arm can join the same request
+            # even if its buffer has yet to reach the refill threshold.
+            return self.active and not (self.failure or self.held or self.pending is not None)
+        return super().should_request(task_version=task_version)
 
-class RemoteChunkRunner:
-    def __init__(self, client, config: dict, task: str, control_mode: str, *, episode=None,
-                 trace=None, episode_id=None, chunk_blend_steps: int = 0):
-        self.client = client
-        self.config = config
-        self.task = task
-        self.trace = trace
-        self.episode_id = episode_id
+    def join_request(self, observation):
+        with self.lock:
+            self._joining_request = True
+            try:
+                return self.begin(self.anchor_observation(observation))
+            finally:
+                self._joining_request = False
+
+
+class _ArmChunkState:
+    def __init__(self, runner, side, chunk_blend_steps):
+        self.runner = runner
+        self.side = side
+        self.trace = runner.trace
+        self.config = config = runner.config
+        self.chunk_blend_steps = chunk_blend_steps
         self.last_action_trace = None
         self._trace_next_chunk_step = 0
-        self.chunk_blend_steps = chunk_blend_steps
-        self._transition: _ChunkTransition | None = None
-        self.ack_label = "record_ack" if control_mode == "record_only" else "publish_ack"
+        self._transition = None
         self.runtime_now = time.monotonic()
         self.runtime = _ObservationChunkRuntime(
             mode=ExecutionMode.CHUNK,
@@ -71,28 +86,12 @@ class RemoteChunkRunner:
             chunk_merge=CHUNK_MERGE,
             clock=lambda: self.runtime_now,
         )
-        self.runtime.generation = client.generation
+        self.runtime.generation = runner.client.generation
         self.runtime.activate()
-        self.deadline = None if episode is None else time.monotonic() + episode.timeout_s
-        self.done_threshold = None if episode is None else episode.done_threshold
-        self.done_probability = None
-        self.draining = False
-        self.cancelled = Event()
-        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="humanego-infer")
-        self.future = None
-        self.request = None
-        self.retry_at = 0.0
-        self.retrying_timeout = False
-        self._deferred_reconnect = None
-        self.send_lock = Lock()
-        self.sent_at = None
-        self.sent_event = None
-        self.closed = False
-        self.observations_sent = 0
-        self.last_queue_log_at = time.monotonic()
-        self.last_status_counts = (0, 0, 0)
         self.action_interval = float(config["action_interval_s"])
         self.max_observation_age = float(config["max_observation_age_s"])
+        self.done_probability = None
+        self.draining = False
         self.chunks_received = 0
         self.actions_received = 0
         self.actions_added = 0
@@ -105,61 +104,14 @@ class RemoteChunkRunner:
         self._grasp_observation_after = float("-inf")
         self._awaiting_grasp_chunk = False
         self.empty_since = None
-        if self.trace is not None:
-            self.trace_event("episode_start", session_id=client.session_id, generation=client.generation,
-                             server_instance_id=client.instance_id, artifact_identity=client.artifact_identity,
-                             timeout_s=None if episode is None else episode.timeout_s,
-                             done_threshold=self.done_threshold)
+        self.last_queue_log_at = self.runtime_now
+        self.last_status_counts = (0, 0, 0)
 
     def trace_event(self, event, **fields):
-        if self.trace is not None:
-            self.trace.emit(event, episode_id=self.episode_id, **fields)
+        self.runner.trace_event(event, side=self.side, **fields)
 
     def _trace_request(self, request, event, **fields):
-        if self.trace is not None:
-            self.trace_event(event, request_id=request.request_id, generation=request.generation,
-                             session_id=self.client.session_id,
-                             observation_id=request.observation.observation_id, **fields)
-
-    def _trace_chunk_received(self, chunk, done_prob, received_at):
-        provenance = chunk.provenance
-        actions = chunk.canonical_actions.detach().cpu().numpy()
-        finite = np.isfinite(actions)
-        self.trace_event(
-            "chunk_received", at=received_at, session_id=provenance.session_id,
-            generation=provenance.generation, request_id=provenance.request_id,
-            observation_id=provenance.observation_id, done_prob=done_prob,
-            actions=actions.tolist() if finite.all() else np.where(finite, actions, None).tolist(),
-            execution_steps=chunk.execution_steps,
-        )
-
-    def _observation_sent(self, request, reason):
-        now = time.monotonic()
-        if self.trace is not None:
-            observation = request.observation
-            self._trace_request(
-                request, "observation_sent", at=now, reason=reason, queue_steps=self.runtime.queue.qsize(),
-                captured_at_s=observation.capture_time, observation_age_s=now - observation.capture_time,
-                state=observation.features["observation.state"].tolist(),
-            )
-        with self.send_lock:
-            if self.closed:
-                return
-            self.sent_at = now
-            self.observations_sent += 1
-            self.sent_event = (
-                request.request_id[:8],
-                reason,
-                self.runtime.queue.qsize(),
-                (now - request.observation.capture_time) * 1000,
-            )
-
-    def _log_observation_sent(self):
-        # Keep terminal I/O off the inference worker's reply deadline.
-        with self.send_lock:
-            event, self.sent_event = self.sent_event, None
-        if event is not None:
-            LOG.info("OBS_SENT req=%s reason=%s queue=%d obs_age=%.0fms", *event)
+        self.runner._trace_request(request, event, side=self.side, **fields)
 
     def _discard_request(self, request):
         with self.runtime.lock:
@@ -181,7 +133,6 @@ class RemoteChunkRunner:
         previous = None
         if expired:
             self._discard_request(request)
-            self.retrying_timeout = True
             accepted = False
         else:
             if queue_before and self.chunk_blend_steps and self.commands_acknowledged and self._transition is None:
@@ -189,8 +140,6 @@ class RemoteChunkRunner:
             accepted = self.runtime.accept(request, result, task_version=0)
             trimmed = self.runtime.last_accept.get("trimmed_actions", 0)
             unusable = self.runtime.last_accept.get("rejection") == "no usable aligned suffix"
-            if accepted:
-                self.retrying_timeout = False
         queue_after = self.runtime.queue.qsize()
         added = queue_after if accepted else 0
         replaced = queue_before if accepted else 0
@@ -225,7 +174,7 @@ class RemoteChunkRunner:
             if accepted:
                 # Aligned replacement makes this the original chunk's first queued row.
                 self._trace_next_chunk_step = trimmed
-            sent_at = self.sent_at
+            sent_at = self.runner.sent_at
             self._trace_request(
                 request, "chunk_merged", at=now, accepted=accepted, reason=reason,
                 queue_before=queue_before, queue_after=queue_after, received_steps=received,
@@ -241,10 +190,10 @@ class RemoteChunkRunner:
                                     queue_steps=queue_after, tcp_blend_steps=steps)
         LOG.log(
             logging.INFO if accepted else logging.WARNING if expired or unusable else logging.ERROR,
-            "CHUNK_RX req=%s elapsed=%.0fms obs_age=%.0fms received=%d added=%d rejected=%d "
+            "CHUNK_RX side=%s req=%s elapsed=%.0fms obs_age=%.0fms received=%d added=%d rejected=%d "
             "trimmed=%d replaced=%d queue=%d->%d result=%s",
-            request.request_id[:8],
-            (now - (self.sent_at if self.sent_at is not None else request.submitted_at)) * 1000,
+            self.side, request.request_id[:8],
+            (now - (self.runner.sent_at if self.runner.sent_at is not None else request.submitted_at)) * 1000,
             age * 1000,
             received,
             added,
@@ -258,170 +207,6 @@ class RemoteChunkRunner:
         if not accepted and not (expired or unusable):
             raise RuntimeError(f"action chunk rejected: {reason}")
         return accepted
-
-    def _consume_reply(self, *, grasp_paused=False):
-        future, request = self.future, self.request
-        self.future = self.request = None
-        discard_reason = None
-        if request.observation.capture_time <= self._grasp_observation_after:
-            discard_reason = "grasp_replan"
-        elif grasp_paused:
-            # Both a stable close and a settle timeout replan from fresh feedback.
-            discard_reason = "grasp_paused"
-        try:
-            result = future.result()
-        except Exception as exc:
-            error = exc.code if isinstance(exc, ProtocolError) else type(exc).__name__
-            episode_timed_out = self.timed_out()
-            self._trace_request(request, "request_failed", error=str(error), episode_timed_out=episode_timed_out,
-                                sent_at_s=self.sent_at)
-            if episode_timed_out:
-                return
-            local_timeout = isinstance(exc, (RequestCancelled, TimeoutError))
-            if discard_reason and (local_timeout or error in (ErrorCode.BUSY, ErrorCode.MALFORMED)):
-                self._discard_request(request)
-                self._trace_request(request, "request_discarded", reason=discard_reason, error=str(error))
-                self.retrying_timeout |= local_timeout
-                return
-            if local_timeout:
-                self._discard_request(request)
-                self.retrying_timeout = True
-                reason = "observation_expired" if isinstance(exc, RequestCancelled) else "reply_timeout"
-                LOG.warning("OBS_DROPPED req=%s reason=%s", request.request_id[:8], reason)
-                return
-            if error == ErrorCode.BUSY:
-                # A locally expired request can still be executing on the server.
-                self._discard_request(request)
-                self.retry_at = time.monotonic() + 0.1
-                LOG.debug("OBS_DROPPED req=%s reason=remote_busy", request.request_id[:8])
-                return
-            if error == ErrorCode.TIMEOUT or (error == ErrorCode.STALE and (self.retrying_timeout or discard_reason)):
-                if grasp_paused:
-                    # Keep reading the gripper while the next session handshake waits.
-                    self._discard_request(request)
-                    self._deferred_reconnect = request
-                    self._trace_request(request, "session_reopen_deferred", reason="grasp_paused")
-                else:
-                    self._reopen_after_timeout(request)
-                return
-            LOG.exception(
-                "INFERENCE_FAILED observation_id=%s request_id=%s obs_sent=%s elapsed_s=%.3f error=%s",
-                request.observation.observation_id,
-                request.request_id,
-                self.sent_at is not None,
-                time.monotonic() - request.submitted_at,
-                error,
-            )
-            raise
-        if discard_reason:
-            self._discard_request(request)
-            self._trace_request(request, "request_discarded", reason=discard_reason)
-            return
-        if self.done_threshold is None:
-            self._accept_chunk(request, result)
-            return
-        result, done_probability = result
-        if not self._accept_chunk(request, result):
-            return
-        self.done_probability = done_probability
-        self.draining = done_probability >= self.done_threshold
-        if self.draining:
-            self._trace_request(request, "episode_draining", done_prob=done_probability,
-                                queue_steps=self.runtime.queue.qsize())
-            LOG.info(
-                "EPISODE_DRAIN req=%s done_prob=%.4f queue=%d",
-                request.request_id[:8], self.done_probability, self.runtime.queue.qsize(),
-            )
-
-    def _reopen_after_timeout(self, request):
-        # A server-side policy deadline faults the session, so a new observation
-        # needs a new session. Keep the current arm target during the handshake.
-        LOG.warning("OBS_DROPPED req=%s reason=remote_timeout reopening_session", request.request_id[:8])
-        if self.trace is not None:
-            self._trace_request(request, "session_reopening", discarded_steps=self.runtime.queue.qsize())
-        self.runtime.invalidate()
-        self.client.close()
-        self.client, _ = connect_remote(self.config, self.task)
-        self.runtime.generation = self.client.generation
-        if self.trace is not None:
-            self.trace_event("session_reopened", session_id=self.client.session_id, generation=self.client.generation,
-                             server_instance_id=self.client.instance_id, artifact_identity=self.client.artifact_identity,
-                             execution_steps=self.client.capabilities.execution_steps)
-        self.retrying_timeout = False
-        self.retry_at = time.monotonic() + self.action_interval
-
-    def request_if_needed(self, sample_observation, *, grasp_paused=False):
-        """Poll inference and sample only when the queue needs another request."""
-        self._log_observation_sent()
-        if self.closed or self.timed_out():
-            return
-        if self._deferred_reconnect is not None:
-            if grasp_paused:
-                return
-            request, self._deferred_reconnect = self._deferred_reconnect, None
-            self._reopen_after_timeout(request)
-        if self.future is not None and self.future.done():
-            self._consume_reply(grasp_paused=grasp_paused)
-        self._discard_expired_actions()
-        if grasp_paused or self.draining:
-            return
-        if (
-            self.future is None
-            and self.runtime_now >= self.retry_at
-            and not self.timed_out()
-            and self.runtime.should_request()
-        ):
-            observation = sample_observation()
-            if observation is None:
-                self._raise_runtime_failure()
-                return
-            features, captured_at, frame_context = observation
-            if captured_at <= self._grasp_observation_after:
-                return
-            snapshot = ObservationSnapshot(features, captured_at, self.task, observation_id=uuid.uuid4().hex)
-            snapshot = self.runtime.anchor_observation(snapshot)
-            self.request = self.runtime.begin(snapshot)
-            if self.request is not None:
-                reason = "refill" if self.actions_added else "startup"
-                self.sent_at = None
-                receive_callback = {}
-                if self.trace is not None:
-                    queued = self.runtime.queue.qsize()
-                    self._trace_request(
-                        self.request, "refill_requested", at=self.request.submitted_at, reason=reason,
-                        queue_steps=queued, buffer_s=queued * self.action_interval,
-                        configured_refill_s=float(self.config["refill_seconds"]),
-                        effective_refill_s=self.runtime.effective_refill,
-                        observation_cursor=snapshot.action_cursor, queue_cursor=self.request.continuation.cursor,
-                        **frame_context,
-                    )
-                    receive_callback["on_chunk_received"] = self._trace_chunk_received
-                LOG.debug(
-                    "OBS_SUBMIT observation_id=%s request_id=%s",
-                    snapshot.observation_id,
-                    self.request.request_id,
-                )
-                self.future = self.executor.submit(
-                    self.client.infer,
-                    self.request,
-                    on_observation_sent=partial(self._observation_sent, self.request, reason),
-                    require_done=self.done_threshold is not None,
-                    cancelled=partial(self._inference_cancelled, self.request),
-                    **receive_callback,
-                )
-
-        self._raise_runtime_failure()
-
-    def timed_out(self):
-        return self.deadline is not None and time.monotonic() >= self.deadline
-
-    def _inference_cancelled(self, request):
-        return (
-            self.cancelled.is_set()
-            or self.timed_out()
-            or request.observation.capture_time <= self._grasp_observation_after
-            or time.monotonic() - request.observation.capture_time > self.max_observation_age
-        )
 
     def finished_draining(self):
         if not self.draining:
@@ -443,7 +228,7 @@ class RemoteChunkRunner:
             LOG.error(
                 "RUNTIME_FAILED reason=%r pending=%s",
                 self.runtime.failure,
-                self._pending_label(time.monotonic()),
+                self.runner._pending_label(time.monotonic()),
             )
             raise RuntimeError(f"remote chunk runtime failed: {self.runtime.failure}")
 
@@ -491,8 +276,8 @@ class RemoteChunkRunner:
                 self.empty_since = time.monotonic()
                 if self.trace is not None:
                     self.trace_event("queue_empty", at=self.empty_since,
-                                     pending_request_id=self.request.request_id if self.request else None)
-                LOG.warning("QUEUE_EMPTY queue=0 pending=%s", self._pending_label(self.empty_since))
+                                     pending_request_id=self.runtime.pending.request_id if self.runtime.pending else None)
+                LOG.warning("QUEUE_EMPTY queue=0 pending=%s", self.runner._pending_label(self.empty_since))
             return None
         action, provenance = item
         self.actions_popped += 1
@@ -509,7 +294,7 @@ class RemoteChunkRunner:
             }
             self._trace_next_chunk_step += 1
             self.trace_event("action_dequeued", action=action.tolist(), queue_steps=self.runtime.queue.qsize(),
-                             **self.last_action_trace)
+                             **(self.last_action_trace or {}))
         if self.empty_since is not None:
             if self.trace is not None:
                 self.trace_event("queue_resumed", request_id=provenance.request_id,
@@ -567,11 +352,11 @@ class RemoteChunkRunner:
             self.trace_event(
                 "action_rejected", stage="ik", reason=reason, detail=detail,
                 T_base_from_target_tcp=target_tcp.tolist(), ik_elapsed_s=elapsed_s,
-                resumed_inference=was_draining, **self.last_action_trace,
+                resumed_inference=was_draining, **(self.last_action_trace or {}),
             )
         LOG.log(
             logging.WARNING if self.actions_abandoned == 1 else logging.DEBUG,
-            "IK_SKIP action=%d reason=%s detail=%s", self.actions_popped, reason, detail,
+            "IK_SKIP side=%s action=%d reason=%s detail=%s", self.side, self.actions_popped, reason, detail,
         )
 
     def _discard_expired_actions(self) -> int:
@@ -627,15 +412,6 @@ class RemoteChunkRunner:
             LOG.debug("expired current provenance cleared source_age_s=%.3f", expired_current_age)
         return dropped
 
-    def _pending_label(self, now):
-        if self.request is None:
-            return "-"
-        with self.send_lock:
-            sent_at = self.sent_at
-        if sent_at is None:
-            return f"{self.request.request_id[:8]}/sending/{now - self.request.submitted_at:.3f}s"
-        return f"{self.request.request_id[:8]}/waiting/{max(0, now - sent_at):.3f}s"
-
     def log_queue_summary(self, *, grasp_paused=False):
         now = time.monotonic()
         window = now - self.last_queue_log_at
@@ -653,18 +429,320 @@ class RemoteChunkRunner:
         last_popped, last_acknowledged, last_expired = self.last_status_counts
         self.last_status_counts = (self.actions_popped, self.commands_acknowledged, self.actions_expired)
         LOG.info(
-            "STATUS state=%s window=%.1fs queue=%d buffer=%.2fs head_ttl=%s pending=%s popped=%d %s=%d expired=%d",
-            state,
+            "STATUS side=%s state=%s window=%.1fs queue=%d buffer=%.2fs head_ttl=%s pending=%s popped=%d %s=%d expired=%d",
+            self.side, state,
             window,
             queued,
             queued * self.action_interval,
             head_ttl,
-            self._pending_label(now),
+            self.runner._pending_label(now),
             self.actions_popped - last_popped,
-            self.ack_label,
+            self.runner.ack_label,
             self.commands_acknowledged - last_acknowledged,
             self.actions_expired - last_expired,
         )
+
+
+class RemoteChunkRunner:
+    """One transport exchange feeding independently aligned arm queues."""
+
+    def __init__(self, client, config: dict, task: str, control_mode: str, *, episode=None,
+                 trace=None, episode_id=None, chunk_blend_steps: int | dict[str, int] = 0):
+        self.client = client
+        self.config = config
+        self.task = task
+        self.trace = trace
+        self.episode_id = episode_id
+        self.sides = configured_sides(config.get("arm_mode", "single_right"))
+        self.arms = {
+            side: _ArmChunkState(self, side, chunk_blend_steps[side] if isinstance(chunk_blend_steps, dict)
+                                 else chunk_blend_steps)
+            for side in self.sides
+        }
+        self.ack_label = "record_ack" if control_mode == "record_only" else "publish_ack"
+        self.deadline = None if episode is None else time.monotonic() + episode.timeout_s
+        self.done_threshold = None if episode is None else episode.done_threshold
+        self.max_observation_age = float(config["max_observation_age_s"])
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="humanego-infer")
+        self.future = self.request = None
+        self._arm_requests = {}
+        self._request_cancelled = None
+        self._reconnecting = None
+        self.retry_at = 0.0
+        self.retrying_timeout = False
+        self.cancelled = Event()
+        self.send_lock = Lock()
+        self.sent_at = self.sent_event = None
+        self.closed = False
+        self.observations_sent = 0
+        self.trace_event("episode_start", session_id=client.session_id, generation=client.generation,
+                         server_instance_id=client.instance_id, artifact_identity=client.artifact_identity,
+                         timeout_s=None if episode is None else episode.timeout_s, done_threshold=self.done_threshold)
+
+    def arm_state(self, side=None):
+        if side is None:
+            if len(self.sides) != 1:
+                raise ValueError("side is required for bimanual chunk playback")
+            side = self.sides[0]
+        return self.arms[side]
+
+    def trace_event(self, event, **fields):
+        if self.trace is not None:
+            self.trace.emit(event, episode_id=self.episode_id, **fields)
+
+    def _trace_request(self, request, event, **fields):
+        self.trace_event(event, request_id=request.request_id, generation=request.generation,
+                         session_id=self.client.session_id, observation_id=request.observation.observation_id,
+                         **fields)
+
+    def _trace_chunk_received(self, chunk, done_prob, received_at, *, done_prob_by_side=None):
+        provenance = chunk.provenance
+        actions = chunk.canonical_actions.detach().cpu().numpy()
+        finite = np.isfinite(actions)
+        self.trace_event(
+            "chunk_received", at=received_at, session_id=provenance.session_id,
+            generation=provenance.generation, request_id=provenance.request_id,
+            observation_id=provenance.observation_id, done_prob=done_prob, done_prob_by_side=done_prob_by_side,
+            actions=actions.tolist() if finite.all() else np.where(finite, actions, None).tolist(),
+            execution_steps=chunk.execution_steps,
+        )
+
+    def _observation_sent(self, request, sides):
+        now = time.monotonic()
+        observation = request.observation
+        if self.trace is not None:
+            self._trace_request(
+                request, "observation_sent", at=now, sides=sides, captured_at_s=observation.capture_time,
+                observation_age_s=now - observation.capture_time,
+                state=observation.features["observation.state"].tolist(),
+            )
+        with self.send_lock:
+            if not self.closed:
+                self.sent_at = now
+                self.observations_sent += 1
+                self.sent_event = request.request_id[:8], ",".join(sides), (now - observation.capture_time) * 1000
+
+    def _log_observation_sent(self):
+        with self.send_lock:
+            event, self.sent_event = self.sent_event, None
+        if event is not None:
+            LOG.info("OBS_SENT req=%s sides=%s obs_age=%.0fms", *event)
+
+    def _pending_label(self, now):
+        if self.request is None:
+            return "reconnecting" if self._reconnecting is not None else "-"
+        with self.send_lock:
+            sent_at = self.sent_at
+        if sent_at is None:
+            return f"{self.request.request_id[:8]}/sending/{now - self.request.submitted_at:.3f}s"
+        return f"{self.request.request_id[:8]}/waiting/{max(0, now - sent_at):.3f}s"
+
+    def _reopen_after_timeout(self, request):
+        LOG.warning("OBS_DROPPED req=%s reason=remote_timeout reopening_session", request.request_id[:8])
+        for arm in self.arms.values():
+            arm.cancel_drain("session_reopening")
+            arm.runtime.invalidate()
+            arm._transition = None
+
+        def reconnect():
+            self.client.close()
+            return connect_remote(self.config, self.task)[0]
+
+        self._trace_request(request, "session_reopening")
+        self._reconnecting = self.executor.submit(reconnect)
+
+    def _finish_reconnect(self):
+        future, self._reconnecting = self._reconnecting, None
+        self.client = future.result()
+        for arm in self.arms.values():
+            arm.runtime.generation = self.client.generation
+        self.retrying_timeout = False
+        self.trace_event("session_reopened", session_id=self.client.session_id, generation=self.client.generation,
+                         server_instance_id=self.client.instance_id, artifact_identity=self.client.artifact_identity,
+                         execution_steps=self.client.capabilities.execution_steps)
+
+    def _consume_reply(self, eligible):
+        future, request, arm_requests = self.future, self.request, self._arm_requests
+        self.future = self.request = self._request_cancelled = None
+        self._arm_requests = {}
+        participants = {}
+        for side, arm_request in arm_requests.items():
+            arm = self.arms[side]
+            if side in eligible and arm.runtime.pending is arm_request:
+                participants[side] = arm_request
+            else:
+                arm._discard_request(arm_request)
+                arm._trace_request(arm_request, "request_discarded", reason="arm_paused_or_inactive")
+        try:
+            chunk, done = future.result()
+        except Exception as exc:
+            for side, arm_request in participants.items():
+                self.arms[side]._discard_request(arm_request)
+            error = exc.code if isinstance(exc, ProtocolError) else type(exc).__name__
+            self._trace_request(request, "request_failed", error=str(error), sent_at_s=self.sent_at)
+            if self.timed_out():
+                return
+            if isinstance(exc, (RequestCancelled, TimeoutError)):
+                # A discarded request can still be running on the server.
+                self.retrying_timeout = True
+                return
+            if error == ErrorCode.BUSY:
+                self.retry_at = time.monotonic() + 0.1
+                return
+            if error == ErrorCode.TIMEOUT or (error == ErrorCode.STALE and (self.retrying_timeout or not participants)):
+                self._reopen_after_timeout(request)
+                return
+            if not participants and error == ErrorCode.MALFORMED:
+                return
+            raise
+        bimanual = len(self.sides) == 2
+        width = 20 if bimanual else 10
+        if chunk.canonical_actions.shape != (ACTION_STEPS, width) or chunk.execution_steps != ACTION_STEPS:
+            raise ValueError(f"expected a {ACTION_STEPS}x{width} canonical action chunk")
+        for side, arm_request in participants.items():
+            arm = self.arms[side]
+            result = chunk
+            if bimanual:
+                start = 10 * ARM_SIDES.index(side)
+                result = replace(chunk, canonical_actions=chunk.canonical_actions[:, start:start + 10],
+                                 model_actions=None)
+            if not arm._accept_chunk(arm_request, result):
+                self.retrying_timeout |= time.monotonic() - request.observation.capture_time > self.max_observation_age
+                continue
+            self.retrying_timeout = False
+            arm.done_probability = done[side] if bimanual else done
+            arm.draining = self.done_threshold is not None and arm.done_probability >= self.done_threshold
+            if arm.draining:
+                arm._trace_request(arm_request, "episode_draining", done_prob=arm.done_probability,
+                                   queue_steps=arm.runtime.queue.qsize())
+
+    def request_if_needed(self, sample_observation, *, active_sides=None, grasp_paused_sides=()):
+        """Poll one exchange and sample shared inputs when any available arm needs a refill."""
+        self._log_observation_sent()
+        if self.closed or self.timed_out():
+            return
+        active = set(self.sides if active_sides is None else active_sides).difference(grasp_paused_sides)
+        for side, arm_request in self._arm_requests.items():
+            if side not in active:
+                self.arms[side]._discard_request(arm_request)
+        if self.future is not None and self.future.done():
+            self._consume_reply(active)
+        if self._reconnecting is not None:
+            if not self._reconnecting.done():
+                return
+            self._finish_reconnect()
+
+        eligible = []
+        for side in self.sides:
+            arm = self.arms[side]
+            arm._discard_expired_actions()
+            arm._raise_runtime_failure()
+            if side in active and not arm.draining:
+                eligible.append(arm)
+        if (self.future is not None or time.monotonic() < self.retry_at
+                or not any(arm.runtime.should_request() for arm in eligible)):
+            return
+        sampled = sample_observation()
+        if sampled is None:
+            return
+        features, captured_at, frame_context = sampled
+        candidates = [arm for arm in eligible if captured_at > arm._grasp_observation_after]
+        if not any(arm.runtime.should_request() for arm in candidates):
+            return
+        # Local alignment only needs provenance. The wire snapshot owns one
+        # copy of the stereo images regardless of how many arms participate.
+        observation = ObservationSnapshot({}, captured_at, self.task, observation_id=uuid.uuid4().hex)
+        arm_requests = {}
+        wire_anchor = None
+        for arm in candidates:
+            arm.runtime_now = time.monotonic()
+            request = arm.runtime.join_request(observation)
+            if request is None:
+                continue
+            if wire_anchor is None:
+                wire_anchor = request
+            else:
+                request = replace(request, request_id=wire_anchor.request_id)
+                arm.runtime.pending = request
+            arm_requests[arm.side] = request
+        if wire_anchor is None:
+            return
+        bimanual = len(self.sides) == 2
+        continuation = wire_anchor.continuation
+        if bimanual:
+            features = {**features, "observation.arm_active": np.array(
+                [float(side in arm_requests) for side in ARM_SIDES], dtype=np.float32,
+            )}
+            # Chunk inference is observation-only. Each arm aligns its own
+            # result locally, so no shared action continuation is sent.
+            continuation = replace(continuation, model_actions=None, canonical_actions=None)
+        wire = replace(wire_anchor, observation=replace(wire_anchor.observation, features=features),
+                       continuation=continuation)
+        self.request = wire
+        self._arm_requests = arm_requests
+        cancelled = self._request_cancelled = Event()
+        self.sent_at = None
+        for side, request in arm_requests.items():
+            arm = self.arms[side]
+            queued = arm.runtime.queue.qsize()
+            arm._trace_request(
+                request, "refill_requested", reason="refill" if arm.actions_added else "startup",
+                queue_steps=queued, buffer_s=queued * arm.action_interval, effective_refill_s=arm.runtime.effective_refill,
+                observation_cursor=request.observation.action_cursor, queue_cursor=request.continuation.cursor,
+                **frame_context,
+            )
+        self.future = self.executor.submit(
+            self.client.infer, wire, on_observation_sent=partial(self._observation_sent, wire, tuple(arm_requests)),
+            on_chunk_received=self._trace_chunk_received if self.trace is not None else None,
+            require_done=True, require_done_sides=self.sides if bimanual else None,
+            cancelled=partial(self._inference_cancelled, wire, cancelled),
+        )
+
+    def _inference_cancelled(self, request, cancelled):
+        return (self.cancelled.is_set() or cancelled.is_set() or self.timed_out()
+                or time.monotonic() - request.observation.capture_time > self.max_observation_age)
+
+    def timed_out(self):
+        return self.deadline is not None and time.monotonic() >= self.deadline
+
+    def finished_draining(self, side=None):
+        return self.arm_state(side).finished_draining()
+
+    def cancel_drain(self, side=None, reason=None):
+        if reason is None:
+            side, reason = None, side
+        self.arm_state(side).cancel_drain(reason)
+
+    def replan_after_grasp(self, side=None, reason=None):
+        if reason is None:
+            side, reason = None, side
+        arm = self.arm_state(side)
+        arm.replan_after_grasp(reason)
+        request = self._arm_requests.get(arm.side)
+        if request is not None:
+            arm._discard_request(request)
+            if len(self._arm_requests) == 1:
+                self._request_cancelled.set()
+
+    def pop_action(self, side=None):
+        return self.arm_state(side).pop_action()
+
+    def upcoming_grasps(self, side=None, steps=None):
+        if steps is None:
+            side, steps = None, side
+        return self.arm_state(side).upcoming_grasps(steps)
+
+    def command_acknowledged(self, side=None):
+        self.arm_state(side).command_acknowledged()
+
+    def skip_ik_action(self, side=None, reason=None, *, elapsed_s, target_tcp, detail=None):
+        if reason is None:
+            side, reason = None, side
+        self.arm_state(side).skip_ik_action(reason, elapsed_s=elapsed_s, target_tcp=target_tcp, detail=detail)
+
+    def log_queue_summary(self, *, active_sides, grasp_paused_sides):
+        for side in active_sides:
+            self.arms[side].log_queue_summary(grasp_paused=side in grasp_paused_sides)
 
     def close(self, reason):
         with self.send_lock:
@@ -672,45 +750,31 @@ class RemoteChunkRunner:
                 return
             self.closed = True
         self.cancelled.set()
+        self.executor.shutdown(wait=False, cancel_futures=True)
         self._log_observation_sent()
-        remaining = self.runtime.queue.qsize()
         if self.request is not None:
             self._trace_request(self.request, "request_discarded", reason="episode_closed")
-        # Runtime faults can clear the accepted queue internally before teardown.
-        cleared_runtime = (
-            self.actions_added - self.actions_popped - self.actions_expired - self.actions_replaced
-            - self.actions_cleared_for_grasp - remaining
-        )
-        self.runtime.invalidate(held=True)
-        self.executor.shutdown(wait=False, cancel_futures=True)
-        self.trace_event(
-            "episode_end", reason=reason, done_prob=self.done_probability,
-            observations_sent=self.observations_sent, chunks_processed=self.chunks_received,
-            steps_received=self.actions_received, steps_added=self.actions_added,
-            steps_expired=self.actions_expired, steps_replaced=self.actions_replaced,
-            steps_cleared_for_grasp=self.actions_cleared_for_grasp,
-            steps_cleared_by_runtime=cleared_runtime, steps_cleared_on_stop=remaining,
-            steps_dequeued=self.actions_popped, steps_abandoned=self.actions_abandoned,
-            commands_acknowledged=self.commands_acknowledged,
-        )
-        LOG.info(
-            "STOP reason=%r obs_sent=%d chunks=%d received=%d added=%d rejected=%d expired=%d replaced=%d "
-            "cleared_runtime=%d cleared_on_stop=%d popped=%d %s=%d",
-            reason,
-            self.observations_sent,
-            self.chunks_received,
-            self.actions_received,
-            self.actions_added,
-            self.actions_received - self.actions_added,
-            self.actions_expired,
-            self.actions_replaced,
-            cleared_runtime,
-            remaining,
-            self.actions_popped,
-            self.ack_label,
-            self.commands_acknowledged,
-        )
-        return remaining
+        counts = {}
+        for side, arm in self.arms.items():
+            remaining = arm.runtime.queue.qsize()
+            arm.runtime.invalidate(held=True)
+            counts[side] = dict(
+                done_prob=arm.done_probability, chunks_processed=arm.chunks_received,
+                steps_received=arm.actions_received, steps_added=arm.actions_added,
+                steps_expired=arm.actions_expired, steps_replaced=arm.actions_replaced,
+                steps_cleared_for_grasp=arm.actions_cleared_for_grasp, steps_cleared_on_stop=remaining,
+                steps_dequeued=arm.actions_popped, steps_abandoned=arm.actions_abandoned,
+                commands_acknowledged=arm.commands_acknowledged,
+            )
+        self.trace_event("episode_end", reason=reason, observations_sent=self.observations_sent, arms=counts)
+        LOG.info("STOP reason=%r obs_sent=%d arms=%s", reason, self.observations_sent, counts)
+        return sum(side["steps_cleared_on_stop"] for side in counts.values())
 
     def wait_for_worker(self):
         self.executor.shutdown(wait=True, cancel_futures=True)
+        if self._reconnecting is not None:
+            # A new connection acquired during teardown belongs to this runner.
+            if self._reconnecting.cancelled():
+                self._reconnecting = None
+            else:
+                self._finish_reconnect()

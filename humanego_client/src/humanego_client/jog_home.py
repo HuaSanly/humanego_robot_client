@@ -14,19 +14,15 @@ from scipy.spatial.transform import Rotation
 import yaml
 
 from .action_safety import ActionSafety
-from .config import right_hand_transform
+from .config import ARM_SIDES, arm_control_config, arm_robot_config, configured_sides, hand_transform, resolve_arm_mode
 from .episode import wait_for_stable_feedback
 from .ik import (
-    LEFT_ARM_JOINTS,
-    LEFT_GRIPPER_COMMAND_INDEX,
-    RIGHT_GRIPPER_COMMAND_INDEX,
     ArmIK,
-    RightArmIK,
+    GRIPPER_FEEDBACK_INDEX,
     joint_feedback_map,
-    motor_positions_from_feedback,
+    motor_command_from_feedback_multi,
 )
 from .ros_bridge import FeedbackUnavailable, RosBridgeClient
-from .transforms import validate_transform
 
 
 STEPS = {"1": (0.005, 2.0), "2": (0.010, 5.0)}
@@ -40,8 +36,8 @@ class _JogArm:
     side: str
     ik: ArmIK
     hand: np.ndarray
-    gripper_feedback_index: int
-    gripper_command_index: int
+    gripper_open_angle: float
+    safety: ActionSafety
 
 
 def _read_measured(bridge, max_age, arm):
@@ -49,13 +45,10 @@ def _read_measured(bridge, max_age, arm):
     return arm.ik.forward(joint_feedback_map(state["feedback"])) @ arm.hand
 
 
-def _jog_command(feedback, joint_targets, arms, gripper_targets, gripper_open_angle):
-    command = motor_positions_from_feedback(feedback, joint_targets)
-    for side, arm in arms.items():
-        target = gripper_targets[side]
-        if target is not None:
-            command[arm.gripper_command_index] = (1.0 - target) * gripper_open_angle
-    return command
+def _jog_command(feedback, joint_targets, arms, gripper_targets):
+    targets = {side: target for side, target in gripper_targets.items() if target is not None}
+    return motor_command_from_feedback_multi(feedback, joint_targets, targets,
+                                            {side: arms[side].gripper_open_angle for side in targets})
 
 
 def _ypr_deg(pose):
@@ -84,15 +77,20 @@ def _jog_target(current, key, translation_m, rotation_deg):
     return target
 
 
-def _save_home(output, frame, pose, joints, ik):
-    joint_targets = {}
-    for name in ik.active_joint_names:
-        angle = float(joints[name])
-        low, high = ik.joint_limits[name]
-        if not low <= angle <= high:
-            raise ValueError(f"{name} feedback {angle:.4f} rad is outside [{low:.4f}, {high:.4f}]")
-        joint_targets[name] = angle
-    snippet = f"# Measured {ik.side} arm in {frame}  {_pose_text(pose)}\n" + yaml.safe_dump(
+def _save_home(output, frame, joints, arms):
+    joint_targets, comments = {}, []
+    for side, arm in arms.items():
+        pose = arm.ik.forward(joints) @ arm.hand
+        arm.safety.validate_workspace_target(pose, latch=False)
+        comments.append(f"# Measured {side} arm in {frame}  {_pose_text(pose)}\n")
+        targets = joint_targets[side] = {}
+        for name in arm.ik.active_joint_names:
+            angle = float(joints[name])
+            low, high = arm.ik.joint_limits[name]
+            if not low <= angle <= high:
+                raise ValueError(f"{name} feedback {angle:.4f} rad is outside [{low:.4f}, {high:.4f}]")
+            targets[name] = angle
+    snippet = "".join(comments) + yaml.safe_dump(
         {"initial_pose": None, "home_joint_positions_rad": joint_targets}, sort_keys=False,
     )
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -130,11 +128,8 @@ def _draw(window, frame, mode, step, measured, status, recording_status=None, *,
     window.refresh()
 
 
-def _run_keys(window, bridge, arms, frame, control, max_age, output, *,
-              gripper_open_angle, recording=None, ready=None):
-    mode = control["mode"]
+def _run_keys(window, bridge, arms, frame, mode, max_age, output, active_side, *, recording=None, ready=None):
     step = "1"
-    active_side = "right"
     measured = None
     status = "Ready"
     gripper_targets = {"right": None, "left": None}
@@ -167,9 +162,6 @@ def _run_keys(window, bridge, arms, frame, control, max_age, output, *,
             return
         if key == "\t":
             try:
-                if "left" not in arms:
-                    status = "Left arm is not configured"
-                    continue
                 active_side = "left" if active_side == "right" else "right"
                 status = f"Switched to {active_side.upper()} arm"
                 measured = _read_measured(bridge, max_age, arms[active_side])
@@ -198,18 +190,16 @@ def _run_keys(window, bridge, arms, frame, control, max_age, output, *,
                     status = "Gripper command skipped in record_only"
                     continue
                 feedback = bridge.get_state(max_age, require_motor_timestamps=True)["feedback"]
-                if not np.isfinite(gripper_open_angle) or gripper_open_angle <= 0:
-                    raise ValueError("gripper_open_angle_rad must be finite and positive")
                 if key in ("g", "h"):
                     target = float(key == "h")
                 elif gripper_target is not None:
                     target = 0.0 if gripper_target >= 0.5 else 1.0
                 else:
-                    measured_angle = feedback["feetech"][arm.gripper_feedback_index]
-                    measured_closed = float(np.clip(1.0 - measured_angle / gripper_open_angle, 0.0, 1.0))
+                    measured_angle = feedback["feetech"][GRIPPER_FEEDBACK_INDEX[arm.side]]
+                    measured_closed = float(np.clip(1.0 - measured_angle / arm.gripper_open_angle, 0.0, 1.0))
                     target = 0.0 if measured_closed >= 0.5 else 1.0
                 next_targets = {**gripper_targets, active_side: target}
-                command = _jog_command(feedback, {}, arms, next_targets, gripper_open_angle)
+                command = _jog_command(feedback, {}, arms, next_targets)
                 bridge.send_command(command, mode)
                 gripper_targets[active_side] = target
                 status = "Gripper open commanded" if target == 0.0 else "Gripper close commanded"
@@ -224,11 +214,11 @@ def _run_keys(window, bridge, arms, frame, control, max_age, output, *,
                     window, frame, mode, step, measured, "Waiting for stable feedback to save", recording_status,
                     side=arm.side, gripper_target=gripper_target,
                 )
-                state = wait_for_stable_feedback(bridge, max_age, ik.active_joint_names)
+                names = [name for candidate in arms.values() for name in candidate.ik.active_joint_names]
+                state = wait_for_stable_feedback(bridge, max_age, names)
                 joints = joint_feedback_map(state["feedback"])
                 measured = ik.forward(joints) @ hand
-                ActionSafety(control, np.eye(4)).validate_workspace_target(measured)
-                _save_home(output, frame, measured, joints, ik)
+                _save_home(output, frame, joints, arms)
                 status = f"Saved {output}"
             except (OSError, ValueError) as exc:
                 status = f"Save rejected: {exc}"
@@ -243,11 +233,12 @@ def _run_keys(window, bridge, arms, frame, control, max_age, output, *,
             joints = joint_feedback_map(state["feedback"])
             measured = ik.forward(joints) @ hand
             target = _jog_target(measured, key, *STEPS[step])
-            max_joint_delta = max(float(control["max_joint_delta_rad"]), 1.0)
+            arm.safety.validate_workspace_target(target, latch=False)
+            max_joint_delta = max(float(arm.safety.config["max_joint_delta_rad"]), 1.0)
             goal = ik.solve_tcp_pose(target, hand, joints, max_joint_delta).joints
             if mode == "execute":
                 feedback = bridge.get_state(max_age, require_motor_timestamps=True)["feedback"]
-                command = _jog_command(feedback, goal, arms, gripper_targets, gripper_open_angle)
+                command = _jog_command(feedback, goal, arms, gripper_targets)
         except (FeedbackUnavailable, RuntimeError, ValueError) as exc:
             curses.flushinp()
             status = f"Step rejected: {exc}"
@@ -264,17 +255,14 @@ def _run_keys(window, bridge, arms, frame, control, max_age, output, *,
             curses.flushinp()
 
 
-def _jog_and_record(config, record_dir, jog_args, *, gripper_open_angle):
+def _jog_and_record(config, record_dir, jog_args):
     from .recording import record_observations
 
     stop, ready = Event(), Event()
     with ThreadPoolExecutor(max_workers=1) as executor:
         recording = executor.submit(record_observations, config, record_dir, stop, ready)
         try:
-            curses.wrapper(
-                _run_keys, *jog_args, recording=recording, ready=ready,
-                gripper_open_angle=gripper_open_angle,
-            )
+            curses.wrapper(_run_keys, *jog_args, recording=recording, ready=ready)
         except KeyboardInterrupt:
             pass
         finally:
@@ -290,32 +278,23 @@ def jog_home_pose(config, *, output_path: Path, record_dir=None):
         raise SystemExit("--jog requires an interactive terminal")
     robot = config["robot"]
     frame = robot["base_frame"]
-    arms = {
-        "right": _JogArm(
-            side="right",
-            ik=RightArmIK(robot["urdf_path"], frame, robot["right_ee_frame"], robot["active_joint_names"]),
-            hand=right_hand_transform(robot),
-            gripper_feedback_index=9,
-            gripper_command_index=RIGHT_GRIPPER_COMMAND_INDEX,
-        ),
-    }
-    if robot.get("left_ee_frame") is not None and robot.get("T_urdf_left_ee_from_hand") is not None:
-        arms["left"] = _JogArm(
-            side="left",
-            ik=ArmIK(robot["urdf_path"], frame, robot["left_ee_frame"], LEFT_ARM_JOINTS, side="left"),
-            hand=validate_transform(robot["T_urdf_left_ee_from_hand"], "T_urdf_left_ee_from_hand"),
-            gripper_feedback_index=8,
-            gripper_command_index=LEFT_GRIPPER_COMMAND_INDEX,
+    arms = {}
+    for side in ARM_SIDES:
+        arm = arm_robot_config(robot, side)
+        arms[side] = _JogArm(
+            side=side, ik=ArmIK(robot["urdf_path"], frame, arm["ee_frame"], arm["active_joint_names"], side=side),
+            hand=hand_transform(robot, side), gripper_open_angle=float(arm["gripper_open_angle_rad"]),
+            safety=ActionSafety(arm_control_config(config["control"], side), np.eye(4)),
         )
     ipc = config["ipc"]
     bridge = RosBridgeClient(ipc["endpoint"], int(ipc["timeout_ms"]))
-    jog_args = (bridge, arms, frame, config["control"], float(ipc["max_state_age_s"]), output_path)
+    active_side = configured_sides(resolve_arm_mode(config))[0]
+    jog_args = (bridge, arms, frame, config["control"]["mode"], float(ipc["max_state_age_s"]), output_path, active_side)
     try:
-        gripper_open_angle = float(robot["gripper_open_angle_rad"])
         if record_dir is None:
-            curses.wrapper(_run_keys, *jog_args, gripper_open_angle=gripper_open_angle)
+            curses.wrapper(_run_keys, *jog_args)
         else:
-            _jog_and_record(config, record_dir, jog_args, gripper_open_angle=gripper_open_angle)
+            _jog_and_record(config, record_dir, jog_args)
     except KeyboardInterrupt:
         pass
     except (OSError, RuntimeError, ValueError) as exc:

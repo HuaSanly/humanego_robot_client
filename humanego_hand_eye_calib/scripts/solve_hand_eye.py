@@ -14,8 +14,8 @@ import _bootstrap  # noqa: F401
 
 from humanego_hand_eye_calib.session import read_session
 from humanego_hand_eye_calib.settings import (
-    BASE_FRAME, CAMERA_FRAME, DEFAULT_DATA, TRANSFORM_KEY, atomic_write, cli, client_config,
-    load_settings, nominal_hand_eye, parse_hand_eye,
+    BASE_FRAME, DEFAULT_DATA, TRANSFORM_KEY, atomic_write, cli, client_config,
+    load_settings, nominal_hand_eye, parse_hand_eye_for_arm,
 )
 from humanego_hand_eye_calib.solver import solve
 
@@ -36,6 +36,8 @@ def print_report(report):
                   f"{result['mean_board_rotation_rmse_deg']:>10.3f} "
                   f"{delta['delta_trans_mm']:>10.3f} {delta['delta_rot_deg']:>10.3f}")
         print(f"Independent fit: {arm_report['reproj_rmse_px']:.3f} px")
+        print(f"{arm.upper()} independent {TRANSFORM_KEY}:")
+        print(np.asarray(arm_report[TRANSFORM_KEY]))
         print(f"{'ID':<18} {'Corners':>8} {'Independent px':>16} {'Joint px':>10}  {'Use':<8}")
         joint = report["joint"]
         joint_rows = joint["arms"][arm]["samples"] if joint else [{} for _ in arm_report["samples"]]
@@ -51,6 +53,8 @@ def print_report(report):
         delta = report["right_vs_left"]
         print(f"\nRight vs left: {delta['delta_trans_mm']:.3f} mm, {delta['delta_rot_deg']:.3f} deg")
         print(f"Joint fit: {report['joint']['reproj_rmse_px']:.3f} px")
+        print(f"Joint {TRANSFORM_KEY}:")
+        print(np.asarray(report['joint'][TRANSFORM_KEY]))
     print(f"\nCamera frame: {report['urdf_camera_frame']}")
     if report.get("head_joints"):
         head_text = ", ".join(
@@ -61,16 +65,24 @@ def print_report(report):
     delta = report["urdf_nominal_delta"]
     if delta is not None:
         print(f"URDF nominal delta: {delta['delta_trans_mm']:.3f} mm, {delta['delta_rot_deg']:.3f} deg")
-    print(np.asarray(report[TRANSFORM_KEY]))
     for warning in report["warnings"]:
         print(f"Warning: {warning}")
 
 
-def apply_solution(client, solution, payload, stamp):
-    from humanego_client.config import load_calibrations
+def solution_payload(solution):
+    header = "# Maps each arm's URDF camera frame into the raw left optical frame in meters.\n"
+    payload = (header + yaml.safe_dump(solution, sort_keys=False)).encode("utf-8")
+    document = yaml.safe_load(payload)
+    for side in document["arms"]:
+        parse_hand_eye_for_arm(document, side)
+    return payload
+
+
+def apply_solution(client, solution, stamp):
+    from humanego_client.config import load_stereo_calibration
 
     calibration_dir = client["calibration_dir"]
-    load_calibrations(calibration_dir)
+    load_stereo_calibration(calibration_dir)
     urdf = Path(client["robot"]["urdf_path"])
     if urdf.is_file():
         digest = hashlib.sha256(urdf.read_bytes()).hexdigest()
@@ -79,13 +91,32 @@ def apply_solution(client, solution, payload, stamp):
     elif str(client["robot"]["urdf_path"]) != solution["urdf_path"]:
         raise ValueError("client URDF path differs from the session and the client URDF cannot be read")
     active = calibration_dir / "hand_eye.yaml"
-    backup = active.with_name(f"{active.name}.{stamp}.bak")
-    with backup.open("xb") as stream:
-        stream.write(active.read_bytes())
-        stream.flush()
-        os.fsync(stream.fileno())
+    previous_bytes = active.read_bytes() if active.is_file() else None
+    updated = solution
+    if previous_bytes is not None and len(solution["arms"]) == 1:
+        previous = yaml.safe_load(previous_bytes)
+        if not isinstance(previous, dict) or not isinstance(previous.get("arms", {}), dict):
+            raise ValueError("existing hand-eye calibration must contain a YAML mapping of arms")
+        side = next(iter(solution["arms"]))
+        other = "left" if side == "right" else "right"
+        arms = dict(previous.get("arms", {}))
+        if other not in arms and TRANSFORM_KEY in previous:
+            arms[other] = {key: previous[key] for key in (
+                "source", "urdf_camera_frame", TRANSFORM_KEY, "calibration_metrics",
+            ) if key in previous}
+        if isinstance(arms.get(other), dict) and "urdf_camera_frame" not in arms[other]:
+            arms[other] = {**arms[other], "urdf_camera_frame": previous.get("urdf_camera_frame")}
+        updated = {**previous, **solution, "arms": {**arms, **solution["arms"]}}
+        updated.pop(TRANSFORM_KEY, None)
+    payload = solution_payload(updated)
+    if previous_bytes is not None:
+        backup = active.with_name(f"{active.name}.{stamp}.bak")
+        with backup.open("xb") as stream:
+            stream.write(previous_bytes)
+            stream.flush()
+            os.fsync(stream.fileno())
+        print(f"Backup: {backup}")
     atomic_write(active, payload)
-    print(f"Backup: {backup}")
     print(f"Updated: {active}")
 
 
@@ -97,11 +128,14 @@ def main():
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--drop-outliers", action="store_true")
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--joint", action="store_true", help="Use the joint fit for both arms")
     args = parser.parse_args()
     single = args.session and not (args.right_session or args.left_session)
     dual = not args.session and args.right_session and args.left_session
     if not (single or dual):
         parser.error("use --session DIR or both --right-session DIR and --left-session DIR")
+    if args.joint and not dual:
+        parser.error("--joint requires both --right-session and --left-session")
     settings = load_settings(args.config)
     client = client_config(settings)
     sessions = [read_session(path) for path in ([args.session] if single else [args.right_session, args.left_session])]
@@ -111,7 +145,7 @@ def main():
     timestamp = datetime.now(timezone.utc)
     stamp = timestamp.strftime("%Y%m%dT%H%M%S_%fZ")
     camera_frame = sessions[0].camera_frame
-    nominal, nominal_source = nominal_hand_eye(settings, client, camera_frame=camera_frame)
+    nominal, nominal_source = nominal_hand_eye(settings, client, camera_frame=camera_frame, side=sessions[0].arm)
     report = solve(sessions, settings["collection"], settings["solver"], nominal,
                    drop_outliers=args.drop_outliers)
     report.update({
@@ -121,7 +155,24 @@ def main():
         "urdf_path": sessions[0].urdf_path,
         "urdf_sha256": sessions[0].urdf_sha256,
     })
+    solution = build_solution(report, use_joint=args.joint)
+    payload = solution_payload(solution)
+    output = (args.output_dir or (sessions[0].path if single else DEFAULT_DATA / f"{stamp}_dual")).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    atomic_write(output / "calibration_report.yaml", yaml.safe_dump(report, sort_keys=False).encode("utf-8"))
+    atomic_write(output / "hand_eye_solved.yaml", payload)
+    print_report(report)
+    print(f"\nReport: {output / 'calibration_report.yaml'}")
+    print(f"Solution: {output / 'hand_eye_solved.yaml'}")
+    if args.apply:
+        apply_solution(client, solution, stamp)
+
+
+def build_solution(report, *, use_joint=False):
     joint = report["joint"]
+    camera_frame = report["urdf_camera_frame"]
+    arms = report["arms"]
+    source = "humanego_hand_eye_calib"
     metrics = {
         "generated_at_utc": report["generated_at_utc"],
         "urdf_sha256": report["urdf_sha256"],
@@ -134,33 +185,27 @@ def main():
         "right_vs_left": report["right_vs_left"],
         "joint_reproj_rmse_px": None if joint is None else joint["reproj_rmse_px"],
         "urdf_nominal_delta": report["urdf_nominal_delta"],
+        "fit": "joint" if use_joint else "independent",
     }
-    solution = {
-        "source": "humanego_hand_eye_calib_dual_arm" if dual else f"humanego_hand_eye_calib_{sessions[0].arm}",
-        "urdf_path": sessions[0].urdf_path,
+    return {
+        "source": f"{source}_dual_arm" if len(arms) == 2 else f"{source}_{next(iter(arms))}",
+        "urdf_path": report["urdf_path"],
         "base_frame": BASE_FRAME,
         "urdf_camera_frame": camera_frame,
-        TRANSFORM_KEY: report[TRANSFORM_KEY],
+        "arms": {
+            side: {
+                "source": f"{source}_joint" if use_joint else f"{source}_{side}",
+                "urdf_camera_frame": camera_frame,
+                TRANSFORM_KEY: (joint if use_joint else arm)[TRANSFORM_KEY],
+                "calibration_metrics": {
+                    **metrics["arms"][side], "fit": metrics["fit"],
+                    "head_joints": metrics["head_joints"] if use_joint else arm.get("head_joints"),
+                },
+            }
+            for side, arm in arms.items()
+        },
         "calibration_metrics": metrics,
     }
-    if camera_frame == BASE_FRAME:
-        header = (
-            "# Maps base_link (fixed head) into the raw left optical frame. Lengths are in meters.\n"
-            "# The client skips head FK and applies stereo R1 at runtime.\n"
-        )
-    else:
-        header = "# Maps EYEL_Link into the raw left optical frame. Lengths are in meters.\n# The client applies stereo R1 at runtime.\n"
-    payload = (header + yaml.safe_dump(solution, sort_keys=False)).encode("utf-8")
-    parse_hand_eye(yaml.safe_load(payload), expected_camera_frame=camera_frame)
-    output = (args.output_dir or (sessions[0].path if single else DEFAULT_DATA / f"{stamp}_dual")).resolve()
-    output.mkdir(parents=True, exist_ok=True)
-    atomic_write(output / "calibration_report.yaml", yaml.safe_dump(report, sort_keys=False).encode("utf-8"))
-    atomic_write(output / "hand_eye_solved.yaml", payload)
-    print_report(report)
-    print(f"\nReport: {output / 'calibration_report.yaml'}")
-    print(f"Solution: {output / 'hand_eye_solved.yaml'}")
-    if args.apply:
-        apply_solution(client, solution, payload, stamp)
 
 
 if __name__ == "__main__":

@@ -104,33 +104,49 @@ def hand_eye_camera_frame(document):
     return frame
 
 
-def parse_hand_eye(document, *, expected_camera_frame=None):
+def hand_eye_settings_for_arm(document, side):
     import_client()
+    from humanego_client.config import hand_eye_entry
+
+    return hand_eye_entry(document, side)
+
+
+def hand_eye_camera_frame_for_arm(document, side):
+    return hand_eye_camera_frame(hand_eye_settings_for_arm(document, side))
+
+
+def parse_hand_eye(document, *, expected_camera_frame=None):
+    return parse_hand_eye_for_arm(document, "right", expected_camera_frame=expected_camera_frame)
+
+
+def parse_hand_eye_for_arm(document, side, *, expected_camera_frame=None):
+    entry = hand_eye_settings_for_arm(document, side)
     from humanego_client.transforms import validate_transform
 
     if document.get("base_frame") != BASE_FRAME:
         raise ValueError(f"hand-eye base_frame must be {BASE_FRAME}")
-    frame = hand_eye_camera_frame(document)
+    frame = hand_eye_camera_frame(entry)
     if expected_camera_frame is not None and frame != expected_camera_frame:
         raise ValueError(f"hand-eye urdf_camera_frame must be {expected_camera_frame}, got {frame}")
-    transform = validate_transform(document[TRANSFORM_KEY], TRANSFORM_KEY)
+    transform = validate_transform(entry.get(TRANSFORM_KEY), f"{side}.{TRANSFORM_KEY}")
     if not np.allclose(transform[3], [0, 0, 0, 1], atol=1e-6):
         raise ValueError(f"{TRANSFORM_KEY} has an invalid homogeneous row")
     return transform
 
 
-def nominal_hand_eye(settings, client, *, camera_frame=CAMERA_FRAME):
+def nominal_hand_eye(settings, client, *, camera_frame=CAMERA_FRAME, side="right"):
     path = settings.get("nominal_hand_eye_yaml")
     if path:
         document = load_yaml(path)
-        return parse_hand_eye(document, expected_camera_frame=camera_frame), str(path)
+        return parse_hand_eye_for_arm(document, side, expected_camera_frame=camera_frame), str(path)
     if camera_frame == BASE_FRAME:
         return None, "none (fixed-head base_link mode)"
     path = client["calibration_dir"] / "hand_eye.yaml"
     if path.is_file():
         document = load_yaml(path)
-        if document.get("source") == "urdf_camera_link_axes" and document.get("urdf_camera_frame") == camera_frame:
-            return parse_hand_eye(document, expected_camera_frame=camera_frame), str(path)
+        entry = hand_eye_settings_for_arm(document, side)
+        if entry.get("source") == "urdf_camera_link_axes" and entry.get("urdf_camera_frame") == camera_frame:
+            return parse_hand_eye_for_arm(document, side, expected_camera_frame=camera_frame), str(path)
     return np.asarray(NOMINAL_TRANSFORM), "humanego_urdf_camera_link_axes"
 
 

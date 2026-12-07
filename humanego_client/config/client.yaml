@@ -2,12 +2,13 @@ camera_config: camera.yaml
 calibration_dir: calibration
 
 server:
-  # Optional when endpoint, deployment and semantics are specified below.
+  # Optional when endpoint and deployment are specified below.
   config_path: null
   # These values must match the exported server.yaml exactly. humanego_brx is
   # the server robot_type, not the Zenoh deployment name.
   deployment: humanego-pick-cube-anchor
-  semantics: humanego.right-ee.left-rectified-optical.m.row-major-rotation6d.continuous-grasp.v1
+  arm_mode: bimanual  # single_right | single_left | bimanual
+  semantics: null  # Derive from arm_mode unless pinned.
   endpoint: tcp/192.168.5.16:7447
   action_interval_s: 0.0333333333
   refill_seconds: 1.65
@@ -27,29 +28,36 @@ ipc:
 
 robot:
   urdf_path: /home/nvidia/ROS/BRXURDF_ws/src/BRX20260825/urdf/BRX20260825.urdf
-  active_joint_names: [ArmR02_Joint, ArmR03_Joint, ArmR04_Joint, ArmR05_Joint, ArmR06_Joint, ArmR07_Joint, ArmR08_Joint]
   base_frame: base_link
-  right_ee_frame: LinearclampinggripperJZ01_Link
-  # With the wrist camera up and fingertips forward, +X runs left to right
-  # along the rail (JawBlock02 to JawBlock01), +Y runs from finger roots to tips,
-  # and +Z = +X cross +Y points up. The nominal origin is the midpoint
-  # between the fingertips at the nominal closed position.
-  T_urdf_ee_from_hand:
-    - [0.0193868266, 0.9997492054, -0.0112105865, 0.1170013140]
-    - [-0.9998120578, 0.0193855666, -0.0002210520, 0.0020790250]
-    - [-0.0000036730, 0.0112127650, 0.9999371350, 0.0]
-    - [0.0, 0.0, 0.0, 1.0]
-  origin_offset_m: [0.0, 0.0, 0.02]  # 原点偏移 [X, Y, Z]，沿右夹爪局部轴，单位米
-  control_offset_baselink_m: [0.035, 0.0, -0.02]  # base_link 目标位置补偿 [X, Y, Z]，+X 向前、+Y 向左、+Z 向上，单位米
-  left_ee_frame: LinearclampinggripperJZ02_Link
-  # Left hand axes follow the left rail and fingers. +Z points toward the
-  # wrist camera side. The origin is 15 mm back from the nominal tips.
-  T_urdf_left_ee_from_hand:
-    - [0.1391467253, 0.9870800539, 0.0794427852, 0.1009543873]
-    - [-0.9902717752, 0.1386985414, 0.0111591122, 0.0141855973]
-    - [-0.0000036614, -0.0802227019, 0.9967769651, -0.0054416072]
-    - [0.0, 0.0, 0.0, 1.0]
-  gripper_open_angle_rad: 0.8923
+  arms:
+    right:
+      active_joint_names: [ArmR02_Joint, ArmR03_Joint, ArmR04_Joint, ArmR05_Joint, ArmR06_Joint, ArmR07_Joint, ArmR08_Joint]
+      ee_frame: LinearclampinggripperJZ01_Link
+      # With the wrist camera up and fingertips forward, +X runs left to right
+      # along the rail (JawBlock02 to JawBlock01), +Y runs from finger roots to tips,
+      # and +Z = +X cross +Y points up. The nominal origin is the midpoint
+      # between the fingertips at the nominal closed position.
+      T_urdf_ee_from_hand:
+        - [0.0193868266, 0.9997492054, -0.0112105865, 0.1170013140]
+        - [-0.9998120578, 0.0193855666, -0.0002210520, 0.0020790250]
+        - [-0.0000036730, 0.0112127650, 0.9999371350, 0.0]
+        - [0.0, 0.0, 0.0, 1.0]
+      origin_offset_m: [0.0, 0.0, 0.02]  # 原点偏移 [X, Y, Z]，沿右夹爪局部轴，单位米
+      control_offset_baselink_m: [0.035, 0.0, -0.02]  # base_link 目标位置补偿 [X, Y, Z]，+X 向前、+Y 向左、+Z 向上，单位米
+      gripper_open_angle_rad: 0.8923
+    left:
+      active_joint_names: [ArmL02_Joint, ArmL03_Joint, ArmL04_Joint, ArmL05_Joint, ArmL06_Joint, ArmL07_Joint, ArmL08_Joint]
+      ee_frame: LinearclampinggripperJZ02_Link
+      # Left hand axes follow the left rail and fingers. +Z points toward the
+      # wrist camera side. The origin is 15 mm back from the nominal tips.
+      T_urdf_ee_from_hand:
+        - [0.1391467253, 0.9870800539, 0.0794427852, 0.1009543873]
+        - [-0.9902717752, 0.1386985414, 0.0111591122, 0.0141855973]
+        - [-0.0000036614, -0.0802227019, 0.9967769651, -0.0054416072]
+        - [0.0, 0.0, 0.0, 1.0]
+      origin_offset_m: [0.0, 0.0, 0.0]
+      control_offset_baselink_m: [0.0, 0.0, 0.0]
+      gripper_open_angle_rad: 0.8923
 
 control:
   mode: execute  #record_only
@@ -70,6 +78,9 @@ control:
   grasp_rotation_tolerance_deg: 25.0  # IK rotation tolerance for closing the gripper without leveling.
   grasp_level_rotation_tolerance_deg: 25.0  # Closing tolerance relative to the horizontal TCP reference.
   gripper_close_delay_s: 0.0  # Delay the first debounced close request in each episode.
+  arms:
+    right: {}
+    left: {}
 
 episode:
   enabled: true
@@ -77,13 +88,25 @@ episode:
   timeout_s: 120.0
   repeat_delay_s: null  # Set to e.g. 5.0 to repeat after a pause.
   initial_pose: null
+  bimanual_start_policy: delay  # delay | sequential
+  bimanual_start_delay_s: 6.0
+  bimanual_lead_arm: right
   home_joint_positions_rad:
-    ArmR02_Joint: 0.15888500213623047
-    ArmR03_Joint: -0.2637901306152344
-    ArmR04_Joint: -0.5346384048461914
-    ArmR05_Joint: 0.4110393524169922
-    ArmR06_Joint: -0.030679615234375
-    ArmR07_Joint: -0.4509903439453125
-    ArmR08_Joint: -0.8206797075195312
+    right:
+      ArmR02_Joint: 0.15888500213623047
+      ArmR03_Joint: -0.2637901306152344
+      ArmR04_Joint: -0.5346384048461914
+      ArmR05_Joint: 0.4110393524169922
+      ArmR06_Joint: -0.030679615234375
+      ArmR07_Joint: -0.4509903439453125
+      ArmR08_Joint: -0.8206797075195312
+    left:  # Nominal BRX home. Tune on the robot with --jog.
+      ArmL02_Joint: -0.091220139728
+      ArmL03_Joint: 0.196412081733
+      ArmL04_Joint: 0.547817306563
+      ArmL05_Joint: -0.491219321189
+      ArmL06_Joint: 0.054433651224
+      ArmL07_Joint: 0.49
+      ArmL08_Joint: 0.97
   reset_timeout_s: 15.0
   reset_tolerance_rad: 0.10

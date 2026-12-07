@@ -43,7 +43,7 @@ def print_preview(writer, settings, client):
     from humanego_hand_eye_calib.solver import solve
 
     camera_frame = writer.document["urdf_camera_frame"]
-    nominal, _ = nominal_hand_eye(settings, client, camera_frame=camera_frame)
+    nominal, _ = nominal_hand_eye(settings, client, camera_frame=camera_frame, side=writer.document["arm"])
     preview_collection = dict(settings["collection"])
     preview_collection["min_samples"] = min(6, integer(preview_collection["min_samples"], "collection.min_samples", 3))
     result = solve([read_session(writer.path)], preview_collection, settings["solver"], nominal)

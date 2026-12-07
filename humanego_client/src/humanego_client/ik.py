@@ -34,6 +34,8 @@ MOTOR_COMMAND_INDEX = {
 }
 LEFT_GRIPPER_COMMAND_INDEX = 19
 RIGHT_GRIPPER_COMMAND_INDEX = 20
+GRIPPER_FEEDBACK_INDEX = {"left": 8, "right": 9}
+GRIPPER_COMMAND_INDEX = {"left": LEFT_GRIPPER_COMMAND_INDEX, "right": RIGHT_GRIPPER_COMMAND_INDEX}
 IK_POSITION_RESIDUAL_TOLERANCE_M = 0.12
 IK_ROTATION_RESIDUAL_TOLERANCE_RAD = 0.20
 TCP_POSITION_TOLERANCE_M = 0.005
@@ -75,10 +77,20 @@ def motor_positions_from_feedback(feedback: dict, joint_targets: dict[str, float
 
 def motor_command_from_feedback(feedback: dict, joint_targets: dict[str, float], gripper_closed: float,
                                 gripper_open_angle: float) -> np.ndarray:
-    if gripper_closed not in (0.0, 1.0) or gripper_open_angle <= 0:
-        raise ValueError("invalid gripper target calibration")
+    return motor_command_from_feedback_multi(
+        feedback, joint_targets, {"right": gripper_closed}, {"right": gripper_open_angle},
+    )
+
+
+def motor_command_from_feedback_multi(feedback: dict, joint_targets: dict[str, float],
+                                      gripper_targets: dict[str, float],
+                                      gripper_open_angles: dict[str, float]) -> np.ndarray:
     command = motor_positions_from_feedback(feedback, joint_targets)
-    command[RIGHT_GRIPPER_COMMAND_INDEX] = (1.0 - gripper_closed) * gripper_open_angle
+    for side, closed in gripper_targets.items():
+        angle = gripper_open_angles[side]
+        if closed not in (0.0, 1.0) or not math.isfinite(angle) or angle <= 0:
+            raise ValueError(f"invalid {side} gripper target or calibration")
+        command[GRIPPER_COMMAND_INDEX[side]] = (1.0 - closed) * angle
     return command
 
 

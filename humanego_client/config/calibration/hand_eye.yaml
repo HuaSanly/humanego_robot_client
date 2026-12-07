@@ -6,8 +6,20 @@ base_frame: base_link
 urdf_camera_frame: EYEL_Link
 # URDF body axes are +X forward, +Y left, +Z up. Raw optical axes are
 # +X image-right, +Y image-down, +Z forward. Stereo R1 is applied at runtime.
-T_optical_from_urdf_camera:
-  - [0.0, -1.0, 0.0, 0.0]
-  - [0.0, 0.0, -1.0, 0.0]
-  - [1.0, 0.0, 0.0, 0.0]
-  - [0.0, 0.0, 0.0, 1.0]
+arms:
+  right:
+    source: urdf_camera_link_axes
+    urdf_camera_frame: EYEL_Link
+    T_optical_from_urdf_camera:
+      - [0.0, -1.0, 0.0, 0.0]
+      - [0.0, 0.0, -1.0, 0.0]
+      - [1.0, 0.0, 0.0, 0.0]
+      - [0.0, 0.0, 0.0, 1.0]
+  left:
+    source: urdf_camera_link_axes
+    urdf_camera_frame: EYEL_Link
+    T_optical_from_urdf_camera:
+      - [0.0, -1.0, 0.0, 0.0]
+      - [0.0, 0.0, -1.0, 0.0]
+      - [1.0, 0.0, 0.0, 0.0]
+      - [0.0, 0.0, 0.0, 1.0]

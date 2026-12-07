@@ -136,36 +136,37 @@ class FeedbackMonitor:
 class RobotKinematics:
     def __init__(self, robot, arms, *, camera_frame=BASE_FRAME):
         import_client()
-        from humanego_client.config import right_hand_transform
-        from humanego_client.ik import ArmIK, LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS, URDFFrameFK
-        from humanego_client.transforms import validate_transform
+        from humanego_client.config import arm_robot_config, hand_transform
+        from humanego_client.ik import ArmIK, URDFFrameFK
 
         self.urdf_path = robot["urdf_path"]
         self.urdf_sha256 = hashlib.sha256(Path(self.urdf_path).read_bytes()).hexdigest()
         self.camera_frame = camera_frame
-        self.eyel = URDFFrameFK(self.urdf_path, BASE_FRAME, camera_frame)
-        if camera_frame == CAMERA_FRAME and not set(HEAD_JOINTS).issubset(self.eyel.required_joints):
-            raise ValueError("EYEL_Link URDF chain must include both moving head joints")
+        self.camera_fk_by_side = {}
+        camera_fk_by_frame = {}
         self.arms = {}
         self.hand_transforms = {}
         for side in arms:
-            arm_frame = robot[f"{side}_ee_frame"]
+            config = arm_robot_config(robot, side)
+            arm_frame = config["ee_frame"]
             if arm_frame != ARM_FRAMES[side]:
-                raise ValueError(f"robot.{side}_ee_frame must be {ARM_FRAMES[side]}")
-            if side == "right":
-                joints = robot.get("active_joint_names", RIGHT_ARM_JOINTS)
-                self.hand_transforms[side] = right_hand_transform(robot)
-            else:
-                joints = LEFT_ARM_JOINTS
-                self.hand_transforms[side] = validate_transform(
-                    robot["T_urdf_left_ee_from_hand"], "T_urdf_left_ee_from_hand")
-            self.arms[side] = ArmIK(self.urdf_path, BASE_FRAME, arm_frame, joints, side=side)
+                raise ValueError(f"robot.arms.{side}.ee_frame must be {ARM_FRAMES[side]}")
+            frame = camera_frame if isinstance(camera_frame, str) else camera_frame[side]
+            if frame not in camera_fk_by_frame:
+                fk = URDFFrameFK(self.urdf_path, robot["base_frame"], frame)
+                if frame == CAMERA_FRAME and not set(HEAD_JOINTS).issubset(fk.required_joints):
+                    raise ValueError("EYEL_Link URDF chain must include both moving head joints")
+                camera_fk_by_frame[frame] = fk
+            self.camera_fk_by_side[side] = camera_fk_by_frame[frame]
+            self.hand_transforms[side] = hand_transform(robot, side)
+            self.arms[side] = ArmIK(self.urdf_path, robot["base_frame"], arm_frame,
+                                   config["active_joint_names"], side=side)
 
     def poses(self, joints):
-        T_base_from_eyel = self.eyel.forward(joints)
-        T_eyel_from_base = np.linalg.inv(T_base_from_eyel)
         poses = {}
         for side, arm in self.arms.items():
+            T_base_from_eyel = self.camera_fk_by_side[side].forward(joints)
+            T_eyel_from_base = np.linalg.inv(T_base_from_eyel)
             T_base_from_ee = arm.forward(joints)
             T_eyel_from_ee = T_eyel_from_base @ T_base_from_ee
             poses[side] = {

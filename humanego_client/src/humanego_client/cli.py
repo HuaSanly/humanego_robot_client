@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+from .config import ARM_MODES, configured_sides
+
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser()
@@ -10,9 +12,10 @@ def parse_args(argv=None):
         "--config", type=Path, default=Path(__file__).resolve().parents[2] / "config" / "client.yaml",
     )
     parser.add_argument("--control-mode", choices=("record_only", "execute"))
+    parser.add_argument("--arm-mode", choices=ARM_MODES)
     parser.add_argument(
         "--jog", action="store_true",
-        help="Jog the right-hand TCP with the keyboard and save its measured home pose",
+        help="Jog either TCP with the keyboard and save both measured home poses",
     )
     parser.add_argument(
         "--record-dir", type=Path,
@@ -29,4 +32,11 @@ def parse_args(argv=None):
 def apply_control_mode(config, control_mode):
     if control_mode is not None:
         config["control"]["mode"] = control_mode
+    return config
+
+
+def apply_arm_mode(config, arm_mode):
+    if arm_mode is not None:
+        configured_sides(arm_mode)
+        config["server"]["arm_mode"] = arm_mode
     return config

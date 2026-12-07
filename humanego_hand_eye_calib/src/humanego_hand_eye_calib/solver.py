@@ -259,6 +259,22 @@ def _fit_arm(session, primary, minimum, loss, threshold, refine, drop_outliers):
     return retained, estimate, report
 
 
+def _head_summary(sessions):
+    by_joint = {}
+    for session in sessions:
+        for sample in session.samples:
+            for name, angle in (sample.head_joints_rad or {}).items():
+                by_joint.setdefault(name, []).append(angle)
+    return {
+        name: {
+            "mean_rad": float(np.mean(values)),
+            "mean_deg": float(np.degrees(np.mean(values))),
+            "span_deg": float(np.degrees(max(values) - min(values))),
+        }
+        for name, values in sorted(by_joint.items())
+    } or None
+
+
 def solve(sessions, collection, settings, nominal, *, drop_outliers=False):
     if (len(sessions) not in (1, 2)
             or len(sessions) != len({session.arm for session in sessions})):
@@ -343,25 +359,14 @@ def solve(sessions, collection, settings, nominal, *, drop_outliers=False):
 
     head_joints_summary = None
     if sessions[0].camera_frame == BASE_FRAME:
-        by_joint = {}
+        head_joints_summary = _head_summary(retained)
         for session in retained:
-            for sample in session.samples:
-                if sample.head_joints_rad:
-                    for name, angle in sample.head_joints_rad.items():
-                        by_joint.setdefault(name, []).append(angle)
-        if by_joint:
-            head_joints_summary = {}
-            for name, values in sorted(by_joint.items()):
-                span_deg = float(np.degrees(max(values) - min(values)))
-                head_joints_summary[name] = {
-                    "mean_rad": float(np.mean(values)),
-                    "mean_deg": float(np.degrees(np.mean(values))),
-                    "span_deg": span_deg,
-                }
-                if span_deg > 0.5:
-                    warnings.append(
-                        f"Fixed-head calibration saw {name} move by {span_deg:.2f} deg across retained samples"
-                    )
+            arms[session.arm]["head_joints"] = _head_summary([session])
+        for name, info in (head_joints_summary or {}).items():
+            if info["span_deg"] > 0.5:
+                warnings.append(
+                    f"Fixed-head calibration saw {name} move by {info['span_deg']:.2f} deg across retained samples"
+                )
 
     nominal_delta = None
     if nominal is not None:

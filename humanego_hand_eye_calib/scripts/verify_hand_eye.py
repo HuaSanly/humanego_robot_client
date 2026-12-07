@@ -16,8 +16,8 @@ from humanego_hand_eye_calib.geometry import depths, projection
 from humanego_hand_eye_calib.gui import hud, open_window, show, stereo_preview
 from humanego_hand_eye_calib.kinematics import FeedbackMonitor, HEAD_JOINTS, RobotKinematics
 from humanego_hand_eye_calib.settings import (
-    BASE_FRAME, CAMERA_FRAME, DEFAULT_DATA, atomic_write, cli, client_config, hand_eye_camera_frame,
-    load_settings, load_yaml, nominal_hand_eye, parse_hand_eye,
+    CAMERA_FRAME, DEFAULT_DATA, atomic_write, cli, client_config, hand_eye_camera_frame_for_arm,
+    hand_eye_settings_for_arm, load_settings, load_yaml, nominal_hand_eye, parse_hand_eye_for_arm,
 )
 
 
@@ -55,11 +55,13 @@ def draw_axes(image, intrinsics, transform, length, label, ghost):
                     font_scale, color, thickness, cv2.LINE_AA)
 
 
-def overlay(image, intrinsics, poses, hand_eye, R_left, *, T_right_from_left=None, ghost=False):
+def overlay(image, intrinsics, poses, hand_eye_by_side, R_left, *, T_right_from_left=None, ghost=False):
     from humanego_client.transforms import rectified_optical_from_base
 
     for side, frames in poses.items():
-        T_camera_from_base = rectified_optical_from_base(frames["T_base_from_eyel"], hand_eye, R_left)
+        T_camera_from_base = rectified_optical_from_base(
+            frames["T_base_from_eyel"], hand_eye_by_side[side], R_left,
+        )
         if T_right_from_left is not None:
             T_camera_from_base = T_right_from_left @ T_camera_from_base
         prefix = side[0].upper() + (" nominal" if ghost else "")
@@ -97,15 +99,16 @@ def head_status(motion, expected_head):
     return text
 
 
-def verify(args, settings, client, hand_eye, hand_eye_frame, expected_head, nominal, nominal_frame):
-    arms = ("right", "left") if args.arm == "both" else (args.arm,)
-    kinematics = RobotKinematics(client["robot"], arms, camera_frame=hand_eye_frame)
-    nominal_kinematics = kinematics
-    if nominal_frame != hand_eye_frame and nominal is not None:
+def verify(args, settings, client, hand_eye_by_side, camera_frame_by_side, expected_head_by_side,
+           nominal_by_side, nominal_frames):
+    arms = tuple(hand_eye_by_side)
+    kinematics = RobotKinematics(client["robot"], arms, camera_frame=camera_frame_by_side)
+    nominal_kinematics = None
+    if nominal_by_side:
         try:
-            nominal_kinematics = RobotKinematics(client["robot"], arms, camera_frame=nominal_frame)
-        except Exception:
-            nominal_kinematics = None
+            nominal_kinematics = RobotKinematics(client["robot"], nominal_by_side, camera_frame=nominal_frames)
+        except (OSError, ValueError) as exc:
+            print(f"Nominal overlay unavailable: {exc}")
     rectified = args.rectified
     ghost = False
     with ExitStack() as resources:
@@ -113,7 +116,8 @@ def verify(args, settings, client, hand_eye, hand_eye_frame, expected_head, nomi
                                      intrinsics_override=None, teleop_calib_override=None)
         resources.callback(camera.close)
         monitor = FeedbackMonitor(client["ipc"], settings["collection"], arms,
-                                  track_head=(hand_eye_frame == CAMERA_FRAME))
+                                  track_head=(CAMERA_FRAME in (*camera_frame_by_side.values(), *nominal_frames.values())
+                                              or any(expected_head_by_side.values())))
         resources.callback(monitor.close)
         open_window(WINDOW, settings["camera"])
         resources.callback(cv2.destroyAllWindows)
@@ -147,15 +151,15 @@ def verify(args, settings, client, hand_eye, hand_eye_frame, expected_head, nomi
             if motion.state is not None:
                 poses = kinematics.poses(motion.state.joints)
                 nominal_poses = (nominal_kinematics.poses(motion.state.joints)
-                                 if ghost and nominal is not None and nominal_kinematics is not None else None)
+                                 if ghost and nominal_kinematics is not None else None)
                 if nominal_poses is not None:
-                    overlay(image, intrinsics, nominal_poses, nominal, rotation, ghost=True)
-                overlay(image, intrinsics, poses, hand_eye, rotation)
+                    overlay(image, intrinsics, nominal_poses, nominal_by_side, rotation, ghost=True)
+                overlay(image, intrinsics, poses, hand_eye_by_side, rotation)
                 if right_image is not None:
                     if nominal_poses is not None:
-                        overlay(right_image, camera.right_intrinsics, nominal_poses, nominal, rotation,
+                        overlay(right_image, camera.right_intrinsics, nominal_poses, nominal_by_side, rotation,
                                 T_right_from_left=camera.T_right_from_left, ghost=True)
-                    overlay(right_image, camera.right_intrinsics, poses, hand_eye, rotation,
+                    overlay(right_image, camera.right_intrinsics, poses, hand_eye_by_side, rotation,
                             T_right_from_left=camera.T_right_from_left)
             status = "RECTIFIED" if rectified else "RAW"
             rectification_hint = " | r raw/rectified"
@@ -163,11 +167,12 @@ def verify(args, settings, client, hand_eye, hand_eye_frame, expected_head, nomi
                 image = stereo_preview(image, right_image, settings["camera"])
                 status = "TELEOP RECTIFIED"
                 rectification_hint = ""
-            head_line = head_status(motion, expected_head)
-            motion_line = f"{motion.message}   {head_line}" if head_line else motion.message
+            head_lines = [f"{side.upper()} {camera_frame_by_side[side]}  {head_status(motion, expected_head_by_side[side])}"
+                          for side in arms]
             hud(image, [
-                f"{args.arm.upper()}   {status}   {source}   frame={hand_eye_frame}   Nominal {'ON' if ghost else 'OFF'}",
-                motion_line,
+                f"{args.arm.upper()}   {status}   {source}   Nominal {'ON' if ghost else 'OFF'}",
+                motion.message,
+                *head_lines,
                 f"t nominal{rectification_hint} | s snapshot | q/Esc quit",
             ])
             key = show(WINDOW, image)
@@ -192,14 +197,22 @@ def main():
     client = client_config(settings)
     path = args.hand_eye or client["calibration_dir"] / "hand_eye.yaml"
     document = load_yaml(path)
-    hand_eye_frame = hand_eye_camera_frame(document)
-    hand_eye = parse_hand_eye(document, expected_camera_frame=hand_eye_frame)
-    expected_head = (document.get("calibration_metrics") or {}).get("head_joints")
-    nominal_frame = hand_eye_frame if settings.get("nominal_hand_eye_yaml") else CAMERA_FRAME
-    nominal, nominal_source = nominal_hand_eye(settings, client, camera_frame=nominal_frame)
-    print(f"Calibration: {path.resolve()} (frame={hand_eye_frame})")
-    print(f"Nominal: {nominal_source}")
-    verify(args, settings, client, hand_eye, hand_eye_frame, expected_head, nominal, nominal_frame)
+    arms = ("right", "left") if args.arm == "both" else (args.arm,)
+    hand_eye_by_side, camera_frame_by_side, expected_head_by_side = {}, {}, {}
+    nominal_by_side, nominal_frames = {}, {}
+    for side in arms:
+        frame = hand_eye_camera_frame_for_arm(document, side)
+        camera_frame_by_side[side] = frame
+        hand_eye_by_side[side] = parse_hand_eye_for_arm(document, side, expected_camera_frame=frame)
+        entry = hand_eye_settings_for_arm(document, side)
+        expected_head_by_side[side] = (entry.get("calibration_metrics") or {}).get("head_joints")
+        nominal_frame = frame if settings.get("nominal_hand_eye_yaml") else CAMERA_FRAME
+        nominal, source = nominal_hand_eye(settings, client, camera_frame=nominal_frame, side=side)
+        if nominal is not None:
+            nominal_by_side[side], nominal_frames[side] = nominal, nominal_frame
+        print(f"{side.upper()} calibration: {path.resolve()} (frame={frame}), nominal: {source}")
+    verify(args, settings, client, hand_eye_by_side, camera_frame_by_side, expected_head_by_side,
+           nominal_by_side, nominal_frames)
 
 
 if __name__ == "__main__":

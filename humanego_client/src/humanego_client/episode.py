@@ -7,7 +7,8 @@ import time
 
 import numpy as np
 
-from .ik import FEETECH_JOINTS, RIGHT_GRIPPER_COMMAND_INDEX, joint_feedback_map, motor_positions_from_feedback
+from .config import home_joint_config
+from .ik import FEETECH_JOINTS, GRIPPER_FEEDBACK_INDEX, joint_feedback_map, motor_command_from_feedback_multi
 from .ros_bridge import FeedbackUnavailable
 from .transforms import urdf_ee_target_from_hand, validate_transform
 
@@ -35,12 +36,15 @@ class EpisodeConfig:
     done_threshold: float
     timeout_s: float
     repeat_delay_s: float | None
-    home_joint_positions_rad: dict[str, float]
+    home_joint_positions_rad: dict[str, dict[str, float]]
     reset_timeout_s: float
     reset_tolerance_rad: float
     right_hand_rotation_in_base: np.ndarray | None = None
     tcp_z_in_base_m: float | None = None
     tcp_drop_m: float | None = None
+    bimanual_start_policy: str = "delay"
+    bimanual_start_delay_s: float = 6.0
+    bimanual_lead_arm: str = "right"
 
     @property
     def startup_height_tolerance_m(self) -> float:
@@ -49,11 +53,12 @@ class EpisodeConfig:
         return STARTUP_TCP_HEIGHT_TOLERANCE_M
 
     @classmethod
-    def load(cls, values, control_mode, active_joint_names):
+    def load(cls, values, control_mode, active_joint_names_by_side):
         if values is None:
             return None
         if not isinstance(values, dict):
             raise ValueError("episode must be a mapping")
+        home = home_joint_config(values)
         enabled = values.get("enabled", True)
         if type(enabled) is not bool:
             raise ValueError("episode.enabled must be a boolean")
@@ -65,7 +70,15 @@ class EpisodeConfig:
             delay = _number(delay, "repeat_delay_s")
         if not 0 <= threshold <= 1 or (delay is not None and delay < 0):
             raise ValueError("episode requires done_threshold in [0, 1] and repeat_delay_s >= 0")
-        home = values.get("home_joint_positions_rad", {})
+        start_policy = values.get("bimanual_start_policy", "delay")
+        start_delay = _number(values.get("bimanual_start_delay_s", 6.0), "bimanual_start_delay_s")
+        lead_arm = values.get("bimanual_lead_arm", "right")
+        if start_policy not in ("delay", "sequential"):
+            raise ValueError("episode.bimanual_start_policy must be delay or sequential")
+        if start_delay < 0:
+            raise ValueError("episode.bimanual_start_delay_s must be >= 0")
+        if lead_arm not in ("right", "left"):
+            raise ValueError("episode.bimanual_lead_arm must be right or left")
         initial_pose = values.get("initial_pose")
         right_rotation = None
         tcp_z = None
@@ -90,23 +103,28 @@ class EpisodeConfig:
                 tcp_drop = _number(initial_pose["tcp_drop_m"], "initial_pose.tcp_drop_m", positive=True)
             if tcp_z is not None and tcp_drop is not None:
                 raise ValueError("episode.initial_pose accepts either tcp_z_in_base_m or tcp_drop_m")
-        if home is None:
-            home = {}
-        if not isinstance(home, dict) or (
-            (home or (control_mode == "execute" and right_rotation is None))
-            and set(home) != set(active_joint_names)
-        ):
-            raise ValueError("episode.home_joint_positions_rad must specify the captured active arm joints")
+        home_by_side = {}
+        for side, names in active_joint_names_by_side.items():
+            joints = home.get(side)
+            if joints is None and (control_mode != "execute" or right_rotation is not None):
+                continue
+            key = f"home_joint_positions_rad.{side}"
+            if joints is None or set(joints) != set(names):
+                raise ValueError(f"episode.{key} must match robot.arms.{side}.active_joint_names")
+            home_by_side[side] = {name: _number(joints[name], f"{key}.{name}") for name in names}
         return cls(
             threshold,
             _number(values.get("timeout_s", 120.0), "timeout_s", positive=True),
             delay,
-            {name: _number(value, f"home_joint_positions_rad.{name}") for name, value in home.items()},
+            home_by_side,
             _number(values.get("reset_timeout_s", 45.0), "reset_timeout_s", positive=True),
             _number(values.get("reset_tolerance_rad", 0.02), "reset_tolerance_rad", positive=True),
             right_rotation,
             tcp_z,
             tcp_drop,
+            start_policy,
+            start_delay,
+            lead_arm,
         )
 
 
@@ -220,7 +238,7 @@ def plan_initial_pose(arms, start, episode, *, reference_poses=None, drop_m=None
     return goals, targets
 
 
-def initialize_arms(bridge, arms, safety, episode, start, *, max_state_age, open_angle):
+def initialize_arms(bridge, arms, safeties, episode, start, *, max_state_age, open_angles=None):
     """Set the hand orientation before solving the configured height move."""
     arm_sides = ",".join(ik.side for ik, _ in arms)
     if episode.tcp_z_in_base_m is not None or episode.tcp_drop_m is not None:
@@ -228,8 +246,8 @@ def initialize_arms(bridge, arms, safety, episode, start, *, max_state_age, open
         targets, orientation_poses = plan_initial_pose(arms, start, orientation_episode)
         LOG.info("INITIAL_POSE_START stage=orientation arms=%s", arm_sides)
         start = move_arms(
-            bridge, arms, safety, orientation_episode, targets,
-            max_state_age=max_state_age, open_angle=open_angle, open_with_arms=True,
+            bridge, arms, safeties, orientation_episode, targets,
+            max_state_age=max_state_age, open_angles=open_angles, open_with_arms=True,
             expected_start=start, startup_poses=orientation_poses,
         )
         LOG.info("INITIAL_POSE_STAGE_COMPLETE stage=orientation")
@@ -243,8 +261,8 @@ def initialize_arms(bridge, arms, safety, episode, start, *, max_state_age, open
                 )
                 home, startup_poses = plan_initial_pose(arms, start, episode, reference_poses=reference_poses, drop_m=drop_m)
                 start = move_arms(
-                    bridge, arms, safety, episode, home,
-                    max_state_age=max_state_age, open_angle=open_angle, open_with_arms=True,
+                    bridge, arms, safeties, episode, home,
+                    max_state_age=max_state_age, open_angles=open_angles, open_with_arms=True,
                     expected_start=start, startup_poses=startup_poses,
                 )
             return home, startup_poses
@@ -254,32 +272,33 @@ def initialize_arms(bridge, arms, safety, episode, start, *, max_state_age, open
         home, startup_poses = plan_initial_pose(arms, start, episode)
         stage = "orientation"
     else:
-        home, startup_poses = episode.home_joint_positions_rad, None
+        home = {name: angle for ik, _ in arms for name, angle in episode.home_joint_positions_rad[ik.side].items()}
+        startup_poses = None
         stage = "saved_home"
     LOG.info("INITIAL_POSE_START stage=%s arms=%s", stage, arm_sides)
     move_arms(
-        bridge, arms, safety, episode, home,
-        max_state_age=max_state_age, open_angle=open_angle, open_with_arms=True,
+        bridge, arms, safeties, episode, home,
+        max_state_age=max_state_age, open_angles=open_angles, open_with_arms=True,
         expected_start=start, startup_poses=startup_poses,
     )
     return home, startup_poses
 
 
 def move_arms(
-    bridge, arms, safety, episode, joint_target, *, max_state_age,
-    open_angle=None, open_with_arms=False, expected_start=None, startup_poses=None,
+    bridge, arms, safeties, episode, joint_target, *, max_state_age,
+    open_angles=None, open_with_arms=False, expected_start=None, startup_poses=None,
 ):
-    """Publish one arm endpoint and return the joint feedback at arrival."""
+    """Publish the selected arm endpoints and return joint feedback at arrival."""
     names = [name for ik, _ in arms for name in ik.active_joint_names]
     joint_target = {name: joint_target[name] for name in names}
     home = np.array(list(joint_target.values()))
     limits = np.array([ik.joint_limits[name] for ik, _ in arms for name in ik.active_joint_names])
     if not np.isfinite(home).all() or np.any(home < limits[:, 0]) or np.any(home > limits[:, 1]):
         raise ValueError("arm posture exceeds URDF joint limits")
-    if not any(ik.side == "right" for ik, _ in arms):
-        open_angle = None
-    if open_angle is not None and (not math.isfinite(open_angle) or open_angle <= 0):
+    angles = {} if open_angles is None else {ik.side: open_angles[ik.side] for ik, _ in arms}
+    if any(not math.isfinite(angle) or angle <= 0 for angle in angles.values()):
         raise ValueError("invalid gripper open angle")
+    open_targets = dict.fromkeys(angles, 0.0)
 
     state = bridge.get_state(max_state_age, require_motor_timestamps=True)
     feedback = state["feedback"]
@@ -291,12 +310,11 @@ def move_arms(
             raise RuntimeError("arms moved while planning the initial posture")
     target_values = {**values, **joint_target}
     for ik, hand in arms:
+        safety = safeties[ik.side] if isinstance(safeties, dict) else safeties
         safety.validate_workspace_target(ik.forward(target_values) @ hand)
 
-    command = motor_positions_from_feedback(feedback, joint_target)
-    gripper_sent = open_with_arms and open_angle is not None
-    if gripper_sent:
-        command[RIGHT_GRIPPER_COMMAND_INDEX] = open_angle
+    gripper_sent = open_with_arms and bool(angles)
+    command = motor_command_from_feedback_multi(feedback, joint_target, open_targets if gripper_sent else {}, angles)
     sent_after = time.monotonic()
     bridge.send_command(command, "execute")
     deadline = time.monotonic() + episode.reset_timeout_s
@@ -339,16 +357,19 @@ def move_arms(
                 position_label = "TCP XY" if relative_descent else "TCP"
                 last_error = f"{position_label} offset={drift:.3f} m, wrist rotation error={angle:.3f} rad"
                 continue
-        if open_angle is None:
-            return values
-        gripper_error = abs(float(feedback["feetech"][9]) - open_angle)
-        if gripper_error <= tolerance:
-            return values
-        last_error = f"right gripper error={gripper_error:.3f} rad"
-        if not gripper_sent:
-            command = motor_positions_from_feedback(feedback, joint_target)
-            command[RIGHT_GRIPPER_COMMAND_INDEX] = open_angle
+        if angles and not gripper_sent:
+            command = motor_command_from_feedback_multi(feedback, joint_target, open_targets, angles)
             sent_after = time.monotonic()
             bridge.send_command(command, "execute")
             gripper_sent = True
+            last_error = "no fresh gripper feedback after publishing open targets"
+            continue
+        gripper_errors = {
+            side: abs(float(feedback["feetech"][GRIPPER_FEEDBACK_INDEX[side]]) - angle)
+            for side, angle in angles.items()
+        }
+        if all(error <= tolerance for error in gripper_errors.values()):
+            return values
+        side = max(gripper_errors, key=gripper_errors.get)
+        last_error = f"{side} gripper error={gripper_errors[side]:.3f} rad"
     raise TimeoutError(f"arms did not reach the published target: {last_error}")

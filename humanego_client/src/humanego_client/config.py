@@ -1,11 +1,76 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import yaml
 
 from .transforms import validate_transform
+
+
+ARM_MODES = ("single_right", "single_left", "bimanual")
+ARM_SIDES = ("right", "left")
+HAND_EYE_TRANSFORM = "T_optical_from_urdf_camera"
+_LEGACY_ROBOT_KEYS = {
+    "active_joint_names", "right_ee_frame", "left_ee_frame", "T_urdf_ee_from_hand",
+    "T_urdf_left_ee_from_hand", "origin_offset_m", "control_offset_baselink_m", "gripper_open_angle_rad",
+}
+
+
+def configured_sides(arm_mode: str) -> tuple[str, ...]:
+    if arm_mode not in ARM_MODES:
+        raise ValueError(f"server.arm_mode must be one of {ARM_MODES}, got {arm_mode!r}")
+    return ARM_SIDES if arm_mode == "bimanual" else (arm_mode.removeprefix("single_"),)
+
+
+def default_semantics(arm_mode: str) -> str:
+    sides = configured_sides(arm_mode)
+    label = "bimanual" if len(sides) == 2 else sides[0]
+    return f"humanego.{label}-ee.left-rectified-optical.m.row-major-rotation6d.continuous-grasp.v1"
+
+
+def resolve_arm_mode(config: dict) -> str:
+    mode = config["server"].get("arm_mode", "single_right")
+    configured_sides(mode)
+    return mode
+
+
+def home_joint_config(values: dict) -> dict:
+    home = values.get("home_joint_positions_rad", {})
+    if not isinstance(home, dict) or any(
+        side not in ARM_SIDES or not isinstance(joints, dict) for side, joints in home.items()
+    ):
+        raise ValueError("migrate episode.home_joint_positions_rad to {right: {...}, left: {...}}")
+    return home
+
+
+def arm_robot_config(robot_cfg: dict, side: str) -> dict:
+    legacy = _LEGACY_ROBOT_KEYS.intersection(robot_cfg)
+    if legacy:
+        raise ValueError(f"Legacy robot keys {', '.join(sorted(legacy))}; migrate to robot.arms.{{right,left}}")
+    arms = robot_cfg.get("arms")
+    if side not in ARM_SIDES or not isinstance(arms, dict) or not isinstance(arms.get(side), dict):
+        raise ValueError(f"robot.arms.{side} must be a mapping")
+    return arms[side]
+
+
+def _merge(defaults, overrides):
+    result = deepcopy(defaults)
+    for key, value in overrides.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = _merge(result[key], value)
+        else:
+            result[key] = deepcopy(value)
+    return result
+
+
+def arm_control_config(control_cfg: dict, side: str) -> dict:
+    arms = control_cfg.get("arms", {})
+    if not isinstance(arms, dict) or not isinstance(arms.get(side, {}), dict):
+        raise ValueError(f"control.arms.{side} must be a mapping")
+    return _merge({key: value for key, value in control_cfg.items() if key != "arms"}, arms.get(side, {}))
 
 
 def load_config(path: str | Path) -> tuple[dict[str, Any], Path]:
@@ -14,6 +79,30 @@ def load_config(path: str | Path) -> tuple[dict[str, Any], Path]:
         config = yaml.safe_load(stream)
     if not isinstance(config, dict):
         raise ValueError("client config must be a YAML mapping")
+    robot = config.get("robot")
+    if not isinstance(robot, dict):
+        raise ValueError("robot must be a mapping")
+    for side in ARM_SIDES:
+        arm = arm_robot_config(robot, side)
+        prefix = f"robot.arms.{side}"
+        names = arm.get("active_joint_names")
+        if (not isinstance(names, (list, tuple)) or not names
+                or any(not isinstance(name, str) or not name for name in names)
+                or len(set(names)) != len(names)):
+            raise ValueError(f"{prefix}.active_joint_names must list distinct joint names")
+        if not isinstance(arm.get("ee_frame"), str) or not arm["ee_frame"]:
+            raise ValueError(f"{prefix}.ee_frame is required")
+        angle = arm.get("gripper_open_angle_rad")
+        if type(angle) not in (int, float) or not np.isfinite(angle) or angle <= 0:
+            raise ValueError(f"{prefix}.gripper_open_angle_rad must be finite and positive")
+        hand_transform(robot, side)
+        control_offset_baselink(robot, side)
+        arm_control_config(config["control"], side)
+    resolve_arm_mode(config)
+    if config.get("episode") is not None:
+        if not isinstance(config["episode"], dict):
+            raise ValueError("episode must be a mapping")
+        home_joint_config(config["episode"])
     root = config_path.parent
     for key in ("camera_config", "calibration_dir"):
         value = Path(config[key])
@@ -30,28 +119,43 @@ def load_yaml(path: str | Path) -> dict[str, Any]:
 
 
 def require_finite_matrix(value: Any, shape: tuple[int, ...], name: str):
-    import numpy as np
-
     matrix = np.asarray(value, dtype=np.float64)
     if matrix.shape != shape or not np.isfinite(matrix).all():
         raise ValueError(f"{name} must be a finite matrix with shape {shape}")
     return matrix
 
 
-def right_hand_transform(robot: dict[str, Any]):
-    """Map the configured right-hand frame into the URDF gripper frame."""
-    transform = validate_transform(robot["T_urdf_ee_from_hand"], "T_urdf_ee_from_hand").copy()
-    offset = require_finite_matrix(robot.get("origin_offset_m", [0.0, 0.0, 0.0]), (3,), "robot.origin_offset_m")
+def hand_transform(robot_cfg: dict, side: str) -> np.ndarray:
+    """Map the calibrated hand frame into its URDF gripper frame."""
+    arm = arm_robot_config(robot_cfg, side)
+    prefix = f"robot.arms.{side}"
+    transform = validate_transform(arm.get("T_urdf_ee_from_hand"), f"{prefix}.T_urdf_ee_from_hand").copy()
+    offset = require_finite_matrix(arm.get("origin_offset_m", [0.0] * 3), (3,), f"{prefix}.origin_offset_m")
     transform[:3, 3] += transform[:3, :3] @ offset
     return transform
 
 
-def load_calibrations(directory: str | Path):
-    import numpy as np
+def control_offset_baselink(robot_cfg: dict, side: str) -> np.ndarray:
+    arm = arm_robot_config(robot_cfg, side)
+    return require_finite_matrix(arm.get("control_offset_baselink_m", [0.0] * 3), (3,),
+                                 f"robot.arms.{side}.control_offset_baselink_m")
 
+
+def hand_eye_entry(document: dict, side: str) -> dict:
+    if side not in ARM_SIDES:
+        raise ValueError(f"unknown hand-eye arm {side!r}")
+    arms = document.get("arms", {})
+    if not isinstance(arms, dict) or (side in arms and not isinstance(arms[side], dict)):
+        raise ValueError(f"hand-eye arms.{side} must be a mapping")
+    if side not in arms:
+        return document
+    entry = arms[side]
+    return {"urdf_camera_frame": document.get("urdf_camera_frame"), **entry}
+
+
+def load_stereo_calibration(directory: str | Path):
     directory = Path(directory)
     stereo = load_yaml(directory / "stereo.yaml")
-    hand_eye = load_yaml(directory / "hand_eye.yaml")
     required = (
         "camera_matrix_left", "distortion_left", "camera_matrix_right",
         "distortion_right", "rotation_left_to_right", "translation_left_to_right_m",
@@ -61,10 +165,6 @@ def load_calibrations(directory: str | Path):
         missing.append("calibration_validated=true")
     if missing:
         raise ValueError("stereo calibration is incomplete: " + ", ".join(missing))
-    if not hand_eye.get("urdf_camera_frame"):
-        raise ValueError("hand_eye calibration urdf_camera_frame is required")
-    if hand_eye.get("T_optical_from_urdf_camera") is None:
-        raise ValueError("hand_eye calibration T_optical_from_urdf_camera is required")
     for key in ("camera_matrix_left", "camera_matrix_right"):
         require_finite_matrix(stereo[key], (3, 3), key)
     for key in ("rotation_left_to_right",):
@@ -76,12 +176,20 @@ def load_calibrations(directory: str | Path):
         if distortion.size not in (4, 5, 8, 12, 14) or not np.isfinite(distortion).all():
             raise ValueError(f"{key} must contain 4, 5, 8, 12, or 14 finite coefficients")
     require_finite_matrix(stereo["translation_left_to_right_m"], (3,), "translation")
-    hand_transform = require_finite_matrix(
-        hand_eye["T_optical_from_urdf_camera"], (4, 4), "T_optical_from_urdf_camera"
-    )
-    if not np.allclose(hand_transform[3], [0, 0, 0, 1], atol=1e-6):
-        raise ValueError("T_optical_from_urdf_camera must be an SE(3) homogeneous transform")
-    hand_rotation = hand_transform[:3, :3]
-    if not np.allclose(hand_rotation.T @ hand_rotation, np.eye(3), atol=2e-3) or not np.isclose(np.linalg.det(hand_rotation), 1.0, atol=2e-3):
-        raise ValueError("T_optical_from_urdf_camera rotation must be a proper rotation")
-    return stereo, hand_eye
+    return stereo
+
+
+def load_calibrations(directory: str | Path, sides=ARM_SIDES):
+    stereo = load_stereo_calibration(directory)
+    hand_eye = load_yaml(Path(directory) / "hand_eye.yaml")
+    by_side = {}
+    for side in sides:
+        entry = hand_eye_entry(hand_eye, side)
+        frame = entry.get("urdf_camera_frame")
+        if not isinstance(frame, str) or not frame:
+            raise ValueError(f"hand-eye calibration for {side} requires urdf_camera_frame")
+        transform = validate_transform(entry.get(HAND_EYE_TRANSFORM), f"hand-eye {side}.{HAND_EYE_TRANSFORM}")
+        if not np.allclose(transform[3], [0, 0, 0, 1], atol=1e-6):
+            raise ValueError(f"hand-eye {side}.{HAND_EYE_TRANSFORM} has an invalid homogeneous row")
+        by_side[side] = {"urdf_camera_frame": frame, HAND_EYE_TRANSFORM: transform}
+    return stereo, by_side
