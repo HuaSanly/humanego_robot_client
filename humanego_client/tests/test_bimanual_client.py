@@ -1,5 +1,6 @@
 from concurrent.futures import Future
 from copy import deepcopy
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 import shutil
 import sys
@@ -20,6 +21,7 @@ sys.path.insert(0, str(CLIENT / "src"))
 sys.path.insert(0, str(CALIB_SCRIPTS))
 
 import solve_hand_eye as solver_cli
+from humanego_client import episode as episode_module
 from humanego_client import main, runtime
 from humanego_client.cli import apply_arm_mode, parse_args
 from humanego_client.config import (
@@ -29,6 +31,7 @@ from humanego_client.config import (
 from humanego_client.episode import EpisodeConfig
 from humanego_client.ik import (
     GRIPPER_COMMAND_INDEX, GRIPPER_FEEDBACK_INDEX, LEFT_ARM_JOINTS, MOTOR_COMMAND_INDEX, RIGHT_ARM_JOINTS,
+    MotorCommandHold, motor_command_from_feedback_multi,
 )
 from humanego_client.observation import ArmObservationSpec, bimanual_observation_state
 from humanego_client.remote import _validate_capabilities
@@ -37,6 +40,7 @@ from humanego_hand_eye_calib.settings import TRANSFORM_KEY, parse_hand_eye_for_a
 
 
 JOINTS = {"right": RIGHT_ARM_JOINTS, "left": LEFT_ARM_JOINTS}
+HEAD_SLOTS = [11, 12]
 
 
 @pytest.fixture
@@ -415,7 +419,9 @@ def test_reply_done_metadata(monkeypatch):
 
 class _IK:
     def __init__(self, side):
+        self.side = side
         self.active_joint_names = JOINTS[side]
+        self.joint_limits = dict.fromkeys(self.active_joint_names, (-1.0, 1.0))
 
     def forward(self, joints):
         return _transform(x=joints[self.active_joint_names[0]], z=0.4)
@@ -426,13 +432,18 @@ class _IK:
         return SimpleNamespace(joints=goal, T_base_from_tcp=target, T_base_from_ee=target,
                                position_error_m=0., rotation_error_rad=0., position_only=False)
 
+    def solve_tcp_pose(self, target, hand, joints, max_joint_delta):
+        return self.solve_tcp(target, hand, joints, max_joint_delta, previous=None)
+
 
 class _EpisodeRunner:
     trace = None
 
-    def __init__(self, clock, *, close_right=False):
+    def __init__(self, clock, *, close_right=False, steps_to_drain=None, right_wait_ticks=0):
         self.clock = clock
         self.close_right = close_right
+        self.steps_to_drain = {"right": 1, "left": 8} if steps_to_drain is None else steps_to_drain
+        self.right_wait_ticks = right_wait_ticks
         self.steps = {side: 0 for side in ARM_SIDES}
         self.requests = []
         self.events = []
@@ -444,12 +455,15 @@ class _EpisodeRunner:
         self.events.append((event, fields))
 
     def finished_draining(self, side):
-        return self.steps[side] >= (1 if side == "right" else 8) and not self.close_right
+        return self.steps[side] >= self.steps_to_drain[side] and not self.close_right
 
     def request_if_needed(self, sample_observation, *, active_sides, grasp_paused_sides):
         self.requests.append((self.clock.now, active_sides, grasp_paused_sides))
 
     def pop_action(self, side):
+        if side == "right" and self.right_wait_ticks:
+            self.right_wait_ticks -= 1
+            return None
         self.steps[side] += 1
         x = 0.03 if side == "right" else -0.008 * min(self.steps[side], 8)
         action = ee_state_in_camera(np.eye(4), _transform(x=x, z=0.4), float(self.close_right and side == "right"))
@@ -466,22 +480,26 @@ class _EpisodeRunner:
 
 
 class _Bridge:
-    def __init__(self, clock, arms, *, hold_right_closed=False, hold_right_open=False):
+    def __init__(self, clock, arms, *, hold_right_closed=False, hold_right_open=False, sag_slots=()):
         self.clock, self.arms = clock, arms
         self.hold_right_closed, self.hold_right_open = hold_right_closed, hold_right_open
+        self.sag_slots = list(sag_slots)
         self.command = np.zeros(21)
         self.commands = []
 
     def get_state(self, max_age, *, require_motor_timestamps):
         stamp = self.clock.now - 0.001
-        feetech = self.command[11:].copy()
+        feedback = self.command.copy()
+        if self.commands and self.sag_slots:
+            feedback[self.sag_slots] -= 0.01
+        feetech = feedback[11:]
         if self.hold_right_closed and self.clock.now < 10.13:
             feetech[GRIPPER_FEEDBACK_INDEX["right"]] = 0.0
         if self.hold_right_open:
             feetech[GRIPPER_FEEDBACK_INDEX["right"]] = self.arms["right"].spec.gripper_open_angle
         return {
             "captured_at": stamp, "motor_feedback_at": {"damiao": stamp, "feetech": stamp},
-            "feedback": {"damiao": self.command[3:11].copy(), "feetech": feetech},
+            "feedback": {"damiao": feedback[3:11], "feetech": feetech},
         }
 
     def send_command(self, command, mode, *, action_context=None):
@@ -559,3 +577,217 @@ def test_grasp_hold_timeout_keeps_last_combined_command(config, monkeypatch):
     right_joint = MOTOR_COMMAND_INDEX[JOINTS["right"][0]]
     assert bridge.command[right_joint] == pytest.approx(0.03)
     assert bridge.command[GRIPPER_COMMAND_INDEX["right"]] == 0.
+
+
+def _arm_slots(side):
+    return [MOTOR_COMMAND_INDEX[name] for name in JOINTS[side]]
+
+
+def test_motor_command_hold_validates_without_mutating_the_baseline():
+    hold = MotorCommandHold()
+    feedback = {"damiao": np.arange(8) / 100, "feetech": np.arange(10) / 100}
+    sagged = {source: values - 0.01 for source, values in feedback.items()}
+    joint = JOINTS["right"][0]
+    first = hold.compose(feedback, {joint: 0.25}, {"right": 0.0}, {"right": 0.8})
+    assert hold.current is None
+    assert first.shape == (21,) and first.dtype == np.float64
+    np.testing.assert_array_equal(first, motor_command_from_feedback_multi(
+        feedback, {joint: 0.25}, {"right": 0.0}, {"right": 0.8},
+    ))
+    assert hold.compose(sagged, {})[11] == sagged["feetech"][0]
+    hold.commit(first)
+
+    expected = first.copy()
+    first[:] = 99.0
+    current = hold.current
+    assert current is not None
+    current[:] = 98.0
+    expected[MOTOR_COMMAND_INDEX[joint]] = 0.3
+    next_command = hold.compose(sagged, {joint: 0.3})
+    np.testing.assert_array_equal(next_command, expected)
+    expected[MOTOR_COMMAND_INDEX[joint]] = 0.25
+
+    with pytest.raises(ValueError, match="invalid joint target"):
+        hold.compose(sagged, {joint: 0.7, JOINTS["left"][0]: np.nan})
+    with pytest.raises(ValueError, match="invalid right gripper"):
+        hold.compose(sagged, {joint: 0.7}, {"right": 0.5}, {"right": 0.8})
+    with pytest.raises(KeyError, match="right"):
+        hold.compose(sagged, {joint: 0.7}, {"right": 0.0})
+    for invalid_command in (np.zeros((21, 1)), np.full(21, np.inf), np.full(21, complex(1, np.inf))):
+        with pytest.raises(ValueError, match="finite 21-motor vector"):
+            hold.commit(invalid_command)
+    with pytest.raises(ValueError, match="finite 21-motor vector"):
+        hold.latch({**feedback, "feetech": np.full(10, np.nan)}, force=True)
+    np.testing.assert_array_equal(hold.current, expected)
+    np.testing.assert_array_equal(hold.latch(sagged), expected)
+    reset = hold.latch(sagged, force=True)
+    np.testing.assert_array_equal(reset, motor_command_from_feedback_multi(sagged, {}, {}, {}))
+    reset[:] = 0.0
+    np.testing.assert_array_equal(hold.current, motor_command_from_feedback_multi(sagged, {}, {}, {}))
+
+
+@pytest.mark.parametrize("arm_mode", ["single_right", "single_left"])
+@pytest.mark.parametrize("mode", ["execute", "record_only"])
+def test_single_arm_episode_holds_inactive_motors(config, monkeypatch, arm_mode, mode):
+    clock = _Clock()
+    monkeypatch.setattr(main, "time", clock)
+    side, = configured_sides(arm_mode)
+    inactive = "left" if side == "right" else "right"
+    held_slots = _arm_slots(inactive) + [GRIPPER_COMMAND_INDEX[inactive]] + HEAD_SLOTS
+    config["control"]["mode"] = mode
+    config["server"]["arm_mode"] = arm_mode
+    episode = EpisodeConfig.load(config["episode"], mode, {side: JOINTS[side]})
+    arms = {side: _controllers(config)[side]}
+    bridge = _Bridge(clock, arms, sag_slots=held_slots)
+    baseline = np.arange(1, len(held_slots) + 1) / 100
+    bridge.command[held_slots] = baseline
+    runner = _EpisodeRunner(clock, steps_to_drain={side: 4})
+    camera = SimpleNamespace(left_rectification_rotation=np.eye(3))
+
+    assert main._play_episode(runner, config, camera, bridge, arms, episode) == "model_done"
+
+    assert runner.steps[side] == 4
+    assert len(bridge.commands) > 4
+    for _, _, command in bridge.commands:
+        assert command.shape == (21,)
+        np.testing.assert_array_equal(command[held_slots], baseline)
+
+
+def test_bimanual_episode_holds_lead_while_waiting_and_during_wrap_open(config, monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(main, "time", clock)
+    episode = EpisodeConfig.load({**config["episode"], "bimanual_start_policy": "sequential",
+                                  "bimanual_lead_arm": "right"}, "execute", JOINTS)
+    arms = _controllers(config)
+    right_joints = _arm_slots("right")
+    held_slots = right_joints + [GRIPPER_COMMAND_INDEX["right"]] + HEAD_SLOTS
+    bridge = _Bridge(clock, arms, sag_slots=held_slots)
+    bridge.command[held_slots] = np.arange(1, len(held_slots) + 1) / 100
+    hold = MotorCommandHold()
+    baseline = hold.latch(bridge.get_state(1.0, require_motor_timestamps=True)["feedback"])
+    bridge.command[held_slots] -= 0.01
+    wait_ticks = 3
+    runner = _EpisodeRunner(clock, right_wait_ticks=wait_ticks)
+    camera = SimpleNamespace(left_rectification_rotation=np.eye(3))
+
+    assert main._play_episode(runner, config, camera, bridge, arms, episode, command_hold=hold) == "model_done"
+
+    for _, phases, command in bridge.commands[:wait_ticks]:
+        assert phases == {"right": "running", "left": "waiting_start"}
+        np.testing.assert_array_equal(command[held_slots], baseline[held_slots])
+    _, phases, policy_command = bridge.commands[wait_ticks]
+    assert phases["right"] == "running"
+    assert policy_command[right_joints[0]] == pytest.approx(0.03)
+    wrap_commands = [command for _, phases, command in bridge.commands if phases["right"] == "wrap_open"]
+    assert wrap_commands
+    for command in wrap_commands:
+        np.testing.assert_array_equal(command[right_joints], policy_command[right_joints])
+
+
+def _load_module(monkeypatch, name, path):
+    spec = spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_jog_switch_arms_and_grippers_preserves_held_targets(config, monkeypatch, tmp_path):
+    curses = SimpleNamespace(error=RuntimeError, KEY_ENTER=343, flushinp=lambda: None)
+    monkeypatch.setitem(sys.modules, "curses", curses)
+    jog = _load_module(monkeypatch, "humanego_client._test_jog_home", CLIENT / "src/humanego_client/jog_home.py")
+    monkeypatch.setattr(jog, "_draw", lambda *args, **kwargs: None)
+    arms = {
+        side: jog._JogArm(side, arm.spec.ik, arm.spec.hand, arm.spec.gripper_open_angle, arm.safety)
+        for side, arm in _controllers(config).items()
+    }
+    bridge = _Bridge(_Clock(), {}, sag_slots=range(3, 21))
+    left_gripper = GRIPPER_COMMAND_INDEX["left"]
+    right_gripper = GRIPPER_COMMAND_INDEX["right"]
+    bridge.command[HEAD_SLOTS + [right_gripper, left_gripper]] = [0.11, 0.12, 0.35, arms["left"].gripper_open_angle]
+    baseline = bridge.command.copy()
+    keys = iter(("d", None, "d", "\t", "d", " ", "g", "h", "x"))
+    window = SimpleNamespace(timeout=lambda delay: None, get_wch=lambda: next(keys))
+
+    jog._run_keys(window, bridge, arms, "base_link", "execute", 1.0, tmp_path / "home.yaml", "right",
+                  recording=Future(), ready=SimpleNamespace(is_set=lambda: True))
+
+    first_right, second_right, left, toggle, opened, closed = [command for _, _, command in bridge.commands]
+    left_joints, right_joints = _arm_slots("left"), _arm_slots("right")
+    assert first_right[right_joints[0]] != second_right[right_joints[0]]
+    assert left[left_joints[0]] != second_right[left_joints[0]]
+    for command in (first_right, second_right):
+        np.testing.assert_array_equal(command[left_joints + [left_gripper]], baseline[left_joints + [left_gripper]])
+    np.testing.assert_array_equal(left[right_joints], second_right[right_joints])
+    held_slots = HEAD_SLOTS + [right_gripper]
+    for command in (first_right, second_right, left, toggle, opened, closed):
+        np.testing.assert_array_equal(command[held_slots], baseline[held_slots])
+    for command, angle in ((toggle, 0.0), (opened, arms["left"].gripper_open_angle), (closed, 0.0)):
+        np.testing.assert_array_equal(command[left_joints + right_joints], left[left_joints + right_joints])
+        assert command[left_gripper] == angle
+
+
+def test_move_arms_holds_other_motors_when_sending_gripper_target(config, monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(episode_module, "time", clock)
+    episode = EpisodeConfig.load(config["episode"], "execute", {"right": JOINTS["right"]})
+    arm = _controllers(config)["right"]
+    right_joints = _arm_slots("right")
+    right_gripper = GRIPPER_COMMAND_INDEX["right"]
+    held_slots = [slot for slot in range(21) if slot not in right_joints + [right_gripper]]
+    bridge = _Bridge(clock, {"right": arm}, sag_slots=range(3, 21))
+    bridge.command[3:] = np.arange(3, 21) / 100
+    baseline = bridge.command.copy()
+    target = dict.fromkeys(JOINTS["right"], 0.03)
+
+    episode_module.move_arms(bridge, [(arm.spec.ik, arm.spec.hand)], arm.safety, episode, target,
+                             max_state_age=1.0, open_angles={"right": arm.spec.gripper_open_angle})
+
+    arm_command, gripper_command = [command for _, _, command in bridge.commands]
+    for command in (arm_command, gripper_command):
+        np.testing.assert_array_equal(command[held_slots], baseline[held_slots])
+        np.testing.assert_array_equal(command[right_joints], list(target.values()))
+    assert arm_command[right_gripper] == baseline[right_gripper]
+    assert gripper_command[right_gripper] == arm.spec.gripper_open_angle
+
+
+def test_move_head_holds_non_head_targets_until_live_feedback_settles(monkeypatch):
+    clock = _Clock()
+    held_slots = [slot for slot in range(21) if slot not in HEAD_SLOTS]
+    bridge = _Bridge(clock, {}, sag_slots=(slot for slot in held_slots if slot >= 3))
+    bridge.command[3:] = np.arange(3, 21) / 100
+    baseline = bridge.command.copy()
+
+    def publish(message):
+        assert message.name == list(head.COMMAND_NAMES)
+        bridge.send_command(np.asarray(message.position), "execute")
+
+    def snapshot(max_age):
+        feedback = bridge.get_state(max_age, require_motor_timestamps=True)["feedback"]
+        return {source: values.tolist() for source, values in feedback.items()}
+
+    rospy = SimpleNamespace(
+        myargv=lambda: ["move_head.py", "15", "--yaw-deg", "10"], init_node=lambda *args, **kwargs: None,
+        Subscriber=lambda *args, **kwargs: None, Publisher=lambda *args, **kwargs: SimpleNamespace(publish=publish),
+        Rate=lambda hz: SimpleNamespace(sleep=lambda: clock.sleep(1.0 / hz)), is_shutdown=lambda: False,
+        Time=SimpleNamespace(now=clock.monotonic), loginfo=lambda *args: None, loginfo_throttle=lambda *args: None,
+    )
+    msg = SimpleNamespace(JointState=lambda: SimpleNamespace(header=SimpleNamespace()))
+    monkeypatch.setitem(sys.modules, "rospy", rospy)
+    monkeypatch.setitem(sys.modules, "rosgraph", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "sensor_msgs", SimpleNamespace(msg=msg))
+    monkeypatch.setitem(sys.modules, "sensor_msgs.msg", msg)
+    head = _load_module(monkeypatch, "_test_move_head", CLIENT.parent / "scripts/move_head.py")
+    monkeypatch.setattr(head, "time", clock)
+    monkeypatch.setattr(head, "topic_has_publisher", lambda topic: True)
+    monkeypatch.setattr(head, "FeedbackBuffer", lambda: SimpleNamespace(
+        callback=lambda *args: None, snapshot=snapshot, wait_for_snapshot=lambda timeout, max_age: snapshot(max_age),
+    ))
+
+    assert head.main() == 0
+
+    assert len(bridge.commands) == 1 + head.SETTLE_SAMPLES
+    for _, _, command in bridge.commands:
+        np.testing.assert_array_equal(command[held_slots], baseline[held_slots])
+        np.testing.assert_allclose(command[HEAD_SLOTS], np.deg2rad([10, 15]))

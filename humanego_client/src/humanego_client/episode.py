@@ -8,7 +8,7 @@ import time
 import numpy as np
 
 from .config import home_joint_config
-from .ik import FEETECH_JOINTS, GRIPPER_FEEDBACK_INDEX, joint_feedback_map, motor_command_from_feedback_multi
+from .ik import FEETECH_JOINTS, GRIPPER_FEEDBACK_INDEX, MotorCommandHold, joint_feedback_map
 from .ros_bridge import FeedbackUnavailable
 from .transforms import urdf_ee_target_from_hand, validate_transform
 
@@ -238,8 +238,13 @@ def plan_initial_pose(arms, start, episode, *, reference_poses=None, drop_m=None
     return goals, targets
 
 
-def initialize_arms(bridge, arms, safeties, episode, start, *, max_state_age, open_angles=None):
+def initialize_arms(
+    bridge, arms, safeties, episode, start, *, max_state_age, open_angles=None,
+    command_hold: MotorCommandHold | None = None,
+):
     """Set the hand orientation before solving the configured height move."""
+    if command_hold is None:
+        command_hold = MotorCommandHold()
     arm_sides = ",".join(ik.side for ik, _ in arms)
     if episode.tcp_z_in_base_m is not None or episode.tcp_drop_m is not None:
         orientation_episode = replace(episode, tcp_z_in_base_m=None, tcp_drop_m=None)
@@ -248,7 +253,7 @@ def initialize_arms(bridge, arms, safeties, episode, start, *, max_state_age, op
         start = move_arms(
             bridge, arms, safeties, orientation_episode, targets,
             max_state_age=max_state_age, open_angles=open_angles, open_with_arms=True,
-            expected_start=start, startup_poses=orientation_poses,
+            expected_start=start, startup_poses=orientation_poses, command_hold=command_hold,
         )
         LOG.info("INITIAL_POSE_STAGE_COMPLETE stage=orientation")
         if episode.tcp_drop_m is not None:
@@ -263,7 +268,7 @@ def initialize_arms(bridge, arms, safeties, episode, start, *, max_state_age, op
                 start = move_arms(
                     bridge, arms, safeties, episode, home,
                     max_state_age=max_state_age, open_angles=open_angles, open_with_arms=True,
-                    expected_start=start, startup_poses=startup_poses,
+                    expected_start=start, startup_poses=startup_poses, command_hold=command_hold,
                 )
             return home, startup_poses
         home, startup_poses = plan_initial_pose(arms, start, episode, reference_poses=orientation_poses)
@@ -279,7 +284,7 @@ def initialize_arms(bridge, arms, safeties, episode, start, *, max_state_age, op
     move_arms(
         bridge, arms, safeties, episode, home,
         max_state_age=max_state_age, open_angles=open_angles, open_with_arms=True,
-        expected_start=start, startup_poses=startup_poses,
+        expected_start=start, startup_poses=startup_poses, command_hold=command_hold,
     )
     return home, startup_poses
 
@@ -287,8 +292,11 @@ def initialize_arms(bridge, arms, safeties, episode, start, *, max_state_age, op
 def move_arms(
     bridge, arms, safeties, episode, joint_target, *, max_state_age,
     open_angles=None, open_with_arms=False, expected_start=None, startup_poses=None,
+    command_hold: MotorCommandHold | None = None,
 ):
     """Publish the selected arm endpoints and return joint feedback at arrival."""
+    if command_hold is None:
+        command_hold = MotorCommandHold()
     names = [name for ik, _ in arms for name in ik.active_joint_names]
     joint_target = {name: joint_target[name] for name in names}
     home = np.array(list(joint_target.values()))
@@ -314,9 +322,10 @@ def move_arms(
         safety.validate_workspace_target(ik.forward(target_values) @ hand)
 
     gripper_sent = open_with_arms and bool(angles)
-    command = motor_command_from_feedback_multi(feedback, joint_target, open_targets if gripper_sent else {}, angles)
+    command = command_hold.compose(feedback, joint_target, open_targets if gripper_sent else None, angles)
     sent_after = time.monotonic()
     bridge.send_command(command, "execute")
+    command_hold.commit(command)
     deadline = time.monotonic() + episode.reset_timeout_s
 
     relative_descent = episode.tcp_drop_m is not None
@@ -358,9 +367,10 @@ def move_arms(
                 last_error = f"{position_label} offset={drift:.3f} m, wrist rotation error={angle:.3f} rad"
                 continue
         if angles and not gripper_sent:
-            command = motor_command_from_feedback_multi(feedback, joint_target, open_targets, angles)
+            command = command_hold.compose(feedback, joint_target, open_targets, angles)
             sent_after = time.monotonic()
             bridge.send_command(command, "execute")
+            command_hold.commit(command)
             gripper_sent = True
             last_error = "no fresh gripper feedback after publishing open targets"
             continue

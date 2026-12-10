@@ -29,6 +29,7 @@ from .grasp_leveling import (
 from .ik import (
     IK_ROTATION_RESIDUAL_TOLERANCE_RAD,
     GRIPPER_FEEDBACK_INDEX,
+    MotorCommandHold,
     TCP_POSITION_TOLERANCE_M,
     TCPIKUnavailable,
     joint_feedback_map,
@@ -228,7 +229,9 @@ def _start_waiting_arms(runner, arms, episode, now, started_at):
 
 def _advance_wrap(runner, arm, episode, joints, feedback, feedback_at, now, execute):
     if arm.phase == "running" and arm.grasp_pause is None and runner.finished_draining(arm.side):
-        arm.wrap_hold_joints = arm.measured_joints(joints)
+        arm.wrap_hold_joints = (
+            dict(arm.previous_joints) if arm.previous_joints is not None else arm.measured_joints(joints)
+        )
         arm.change_phase(runner, "wrap_open", now)
     elif arm.phase in ("wrap_open", "wrap_home") and (not execute or feedback_at > arm.wrap_started_at):
         angle = feedback["feetech"][GRIPPER_FEEDBACK_INDEX[arm.side]]
@@ -242,7 +245,7 @@ def _advance_wrap(runner, arm, episode, joints, feedback, feedback_at, now, exec
             arm.change_phase(runner, "done", now)
 
 
-def _compose_command(arms, feedback):
+def _compose_command(arms, feedback, command_hold: MotorCommandHold | None = None):
     joints, grasps, angles = {}, {}, {}
     for side, arm in arms.items():
         target, grasp = arm.command_targets()
@@ -251,6 +254,8 @@ def _compose_command(arms, feedback):
         if grasp is not None:
             grasps[side] = grasp
             angles[side] = arm.spec.gripper_open_angle
+    if command_hold is not None:
+        return command_hold.compose(feedback, joints, grasps, angles)
     return motor_command_from_feedback_multi(feedback, joints, grasps, angles)
 
 
@@ -435,7 +440,9 @@ def _prepare_arm_action(runner, arm, pose, joints, *, execute, feedback_at, max_
 
 
 
-def _play_episode(runner, config, camera, bridge, arms, episode):
+def _play_episode(runner, config, camera, bridge, arms, episode, *, command_hold: MotorCommandHold | None = None):
+    if command_hold is None:
+        command_hold = MotorCommandHold()
     execute = config["control"]["mode"] == "execute"
     max_state_age = float(config["ipc"]["max_state_age_s"])
     max_observation_age = float(config["server"]["max_observation_age_s"])
@@ -570,12 +577,13 @@ def _play_episode(runner, config, camera, bridge, arms, episode):
                 _grasp_trace(runner, arm, "action_rejected", stage="dispatch", reason="grasp_source_expired")
                 _reset_grasp_attempt(runner, arm, "grasp_source_expired")
         if actions or paused or len(active) != len(arms):
-            command = _compose_command(arms, feedback)
+            command = _compose_command(arms, feedback, command_hold)
             bridge.send_command(command, config["control"]["mode"], action_context={
                 "control_tick_at_s": now, "feedback_captured_at_s": feedback_at,
                 "arms": {side: {"phase": arm.phase, **(runner.arm_state(side).last_action_trace or {}),
                                 **actions.get(side, {})} for side, arm in arms.items()},
             } if runner.trace is not None else None)
+            command_hold.commit(command)
             acknowledged_at = time.monotonic()
             for side, action in actions.items():
                 arm = arms[side]
@@ -647,6 +655,7 @@ def _run(config, *, trace=None):
         }
 
     controllers = new_controllers()
+    command_hold = MotorCommandHold()
     if trace is not None:
         trace.emit(
             "run_config", task=server["task"], mode=mode, arm_mode=arm_mode, arm_order=sides,
@@ -685,10 +694,11 @@ def _run(config, *, trace=None):
                 trace.emit("phase_start", **bridge.trace_context)
             state = wait_for_stable_feedback(bridge, max_state_age, [name for group in names.values() for name in group],
                                              include_head=True)
+            command_hold.latch(state["feedback"])
             start = joint_feedback_map(state["feedback"])
             flat_home, startup_poses = initialize_arms(
                 bridge, startup_arms, {side: arm.safety for side, arm in controllers.items()}, episode, start,
-                max_state_age=max_state_age, open_angles=open_angles,
+                max_state_age=max_state_age, open_angles=open_angles, command_hold=command_hold,
             )
             home = {side: {name: flat_home[name] for name in names[side]} for side in sides}
             if trace is not None:
@@ -704,7 +714,7 @@ def _run(config, *, trace=None):
                 remote, server, server["task"], mode, episode=episode, trace=trace, episode_id=round_index,
                 chunk_blend_steps={side: arm.chunk_blend_steps for side, arm in controllers.items()},
             )
-            stop_reason = _play_episode(runner, config, camera, bridge, controllers, episode)
+            stop_reason = _play_episode(runner, config, camera, bridge, controllers, episode, command_hold=command_hold)
             runner.close(stop_reason)
             runner.wait_for_worker()
             remote = runner.client
@@ -723,6 +733,7 @@ def _run(config, *, trace=None):
                     bridge, startup_arms, {side: arm.safety for side, arm in controllers.items()}, episode,
                     {name: angle for targets in home.values() for name, angle in targets.items()},
                     max_state_age=max_state_age, open_angles=open_angles, startup_poses=startup_poses,
+                    command_hold=command_hold,
                 )
                 runner.trace_event("phase_end", phase="reset", status="complete")
             if episode is None or episode.repeat_delay_s is None:

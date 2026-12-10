@@ -2,10 +2,11 @@
 """Move Head02 (yaw) and Head03 (pitch) to absolute target angles.
 
 The motor driver consumes a fixed 21-position JointState layout.  This script
-reads available arm/head feedback and rebuilds that layout on every publish
-so only command positions 11 (Head02) and 12 (Head03) are changed. Feetech
-feedback is required; Damiao feedback is optional. Waist command slots remain
-at the fixed zero pose.
+builds the command from the initial feedback snapshot and sets positions 11
+(Head02) and 12 (Head03) to the requested angles. The arm and gripper targets
+stay fixed throughout publishing. Live Feetech feedback is required to check
+head convergence. Damiao feedback is optional at startup, with zero as the
+fallback. Waist command slots stay at the fixed zero pose.
 """
 
 from __future__ import annotations
@@ -184,12 +185,13 @@ def main() -> int:
     )
 
     values = buffer.wait_for_snapshot(FEEDBACK_WAIT_S, FEEDBACK_MAX_AGE_S)
+    held_command = build_command(values, head02_target_rad, head03_target_rad)
     current_head02 = values["feetech"][0]
     current_head03 = values["feetech"][1]
 
     rospy.loginfo(
         "[move_head] Head02 %.6f -> %.6f rad (%.3f deg), Head03 %.6f -> %.6f rad (%.3f deg); "
-        "preserving other feedback values",
+        "holding non-head positions from the initial command",
         current_head02,
         head02_target_rad,
         yaw_deg,
@@ -205,11 +207,10 @@ def main() -> int:
 
     while not rospy.is_shutdown() and time.monotonic() < deadline:
         values = buffer.snapshot(FEEDBACK_MAX_AGE_S)
-        command = build_command(values, head02_target_rad, head03_target_rad)
         message = JointState()
         message.header.stamp = rospy.Time.now()
         message.name = list(COMMAND_NAMES)
-        message.position = command
+        message.position = held_command.copy()
         publisher.publish(message)
 
         err02 = abs(values["feetech"][0] - head02_target_rad)

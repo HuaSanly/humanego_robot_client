@@ -68,11 +68,15 @@ def motor_positions_from_feedback(feedback: dict, joint_targets: dict[str, float
     command = np.concatenate((WAIST_ZERO_POSITION, feedback["damiao"], feedback["feetech"])).astype(np.float64)
     if command.shape != (21,) or not np.isfinite(command).all():
         raise ValueError("feedback must form a finite 21-motor vector")
+    _apply_joint_targets(command, joint_targets)
+    return command
+
+
+def _apply_joint_targets(command: np.ndarray, joint_targets: dict[str, float]) -> None:
     for name, value in joint_targets.items():
         if name not in MOTOR_COMMAND_INDEX or not np.isfinite(value):
             raise ValueError(f"unsupported or invalid joint target {name}")
         command[MOTOR_COMMAND_INDEX[name]] = float(value)
-    return command
 
 
 def motor_command_from_feedback(feedback: dict, joint_targets: dict[str, float], gripper_closed: float,
@@ -86,12 +90,55 @@ def motor_command_from_feedback_multi(feedback: dict, joint_targets: dict[str, f
                                       gripper_targets: dict[str, float],
                                       gripper_open_angles: dict[str, float]) -> np.ndarray:
     command = motor_positions_from_feedback(feedback, joint_targets)
+    _apply_gripper_targets(command, gripper_targets, gripper_open_angles)
+    return command
+
+
+def _apply_gripper_targets(command: np.ndarray, gripper_targets: dict[str, float],
+                           gripper_open_angles: dict[str, float]) -> None:
     for side, closed in gripper_targets.items():
         angle = gripper_open_angles[side]
         if closed not in (0.0, 1.0) or not math.isfinite(angle) or angle <= 0:
             raise ValueError(f"invalid {side} gripper target or calibration")
         command[GRIPPER_COMMAND_INDEX[side]] = (1.0 - closed) * angle
-    return command
+
+
+class MotorCommandHold:
+    """Hold a feedback baseline or the last successfully sent motor command."""
+
+    def __init__(self) -> None:
+        self._command: np.ndarray | None = None
+
+    @property
+    def current(self) -> np.ndarray | None:
+        return None if self._command is None else self._command.copy()
+
+    def latch(self, feedback: dict, *, force: bool = False) -> np.ndarray:
+        """Capture the initial feedback, replacing the baseline only when forced."""
+        if self._command is None or force:
+            self._command = motor_positions_from_feedback(feedback, {})
+        return self._command.copy()
+
+    def compose(self, feedback: dict, joint_targets: dict[str, float],
+                gripper_targets: dict[str, float] | None = None,
+                gripper_open_angles: dict[str, float] | None = None) -> np.ndarray:
+        """Build a candidate without changing the held command."""
+        command = self.current
+        if command is None:
+            command = motor_positions_from_feedback(feedback, {})
+        _apply_joint_targets(command, joint_targets)
+        if gripper_targets is not None:
+            angles = {} if gripper_open_angles is None else gripper_open_angles
+            _apply_gripper_targets(command, gripper_targets, angles)
+        return command
+
+    def commit(self, command: np.ndarray) -> None:
+        if np.iscomplexobj(command):
+            raise ValueError("command must be a finite 21-motor vector")
+        positions = np.asarray(command, dtype=np.float64)
+        if positions.shape != (21,) or not np.isfinite(positions).all():
+            raise ValueError("command must be a finite 21-motor vector")
+        self._command = positions.copy()
 
 
 def urdf_chain_elements(urdf_path: str, base_link: str, tip_link: str) -> list[str]:

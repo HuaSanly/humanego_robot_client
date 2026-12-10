@@ -19,6 +19,7 @@ from .episode import wait_for_stable_feedback
 from .ik import (
     ArmIK,
     GRIPPER_FEEDBACK_INDEX,
+    MotorCommandHold,
     joint_feedback_map,
     motor_command_from_feedback_multi,
 )
@@ -45,10 +46,12 @@ def _read_measured(bridge, max_age, arm):
     return arm.ik.forward(joint_feedback_map(state["feedback"])) @ arm.hand
 
 
-def _jog_command(feedback, joint_targets, arms, gripper_targets):
+def _jog_command(feedback, joint_targets, arms, gripper_targets, *, command_hold: MotorCommandHold | None = None):
     targets = {side: target for side, target in gripper_targets.items() if target is not None}
-    return motor_command_from_feedback_multi(feedback, joint_targets, targets,
-                                            {side: arms[side].gripper_open_angle for side in targets})
+    angles = {side: arms[side].gripper_open_angle for side in targets}
+    if command_hold is not None:
+        return command_hold.compose(feedback, joint_targets, targets, angles)
+    return motor_command_from_feedback_multi(feedback, joint_targets, targets, angles)
 
 
 def _ypr_deg(pose):
@@ -133,6 +136,7 @@ def _run_keys(window, bridge, arms, frame, mode, max_age, output, active_side, *
     measured = None
     status = "Ready"
     gripper_targets = {"right": None, "left": None}
+    command_hold = MotorCommandHold()
     window.timeout(100)
     try:
         measured = _read_measured(bridge, max_age, arms[active_side])
@@ -199,8 +203,9 @@ def _run_keys(window, bridge, arms, frame, mode, max_age, output, active_side, *
                     measured_closed = float(np.clip(1.0 - measured_angle / arm.gripper_open_angle, 0.0, 1.0))
                     target = 0.0 if measured_closed >= 0.5 else 1.0
                 next_targets = {**gripper_targets, active_side: target}
-                command = _jog_command(feedback, {}, arms, next_targets)
+                command = _jog_command(feedback, {}, arms, next_targets, command_hold=command_hold)
                 bridge.send_command(command, mode)
+                command_hold.commit(command)
                 gripper_targets[active_side] = target
                 status = "Gripper open commanded" if target == 0.0 else "Gripper close commanded"
             except (FeedbackUnavailable, ValueError) as exc:
@@ -238,7 +243,7 @@ def _run_keys(window, bridge, arms, frame, mode, max_age, output, active_side, *
             goal = ik.solve_tcp_pose(target, hand, joints, max_joint_delta).joints
             if mode == "execute":
                 feedback = bridge.get_state(max_age, require_motor_timestamps=True)["feedback"]
-                command = _jog_command(feedback, goal, arms, gripper_targets)
+                command = _jog_command(feedback, goal, arms, gripper_targets, command_hold=command_hold)
         except (FeedbackUnavailable, RuntimeError, ValueError) as exc:
             curses.flushinp()
             status = f"Step rejected: {exc}"
@@ -247,6 +252,7 @@ def _run_keys(window, bridge, arms, frame, mode, max_age, output, active_side, *
         try:
             if mode == "execute":
                 bridge.send_command(command, mode)
+                command_hold.commit(command)
                 status = "Joint target published"
             else:
                 planned = ik.forward({**joints, **goal}) @ hand
