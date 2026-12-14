@@ -43,7 +43,6 @@ robot:
         - [-0.0000036730, 0.0112127650, 0.9999371350, 0.0]
         - [0.0, 0.0, 0.0, 1.0]
       origin_offset_m: [0.0, 0.0, 0.02]  # 原点偏移 [X, Y, Z]，沿右夹爪局部轴，单位米
-      control_offset_baselink_m: [0.035, 0.0, -0.02]  # base_link 目标位置补偿 [X, Y, Z]，+X 向前、+Y 向左、+Z 向上，单位米
       gripper_open_angle_rad: 0.8923
     left:
       active_joint_names: [ArmL02_Joint, ArmL03_Joint, ArmL04_Joint, ArmL05_Joint, ArmL06_Joint, ArmL07_Joint, ArmL08_Joint]
@@ -56,7 +55,6 @@ robot:
         - [-0.0000036614, -0.0802227019, 0.9967769651, -0.0054416072]
         - [0.0, 0.0, 0.0, 1.0]
       origin_offset_m: [0.0, 0.0, 0.0]
-      control_offset_baselink_m: [0.0, 0.0, 0.0]
       gripper_open_angle_rad: 0.8923
 
 control:
@@ -72,12 +70,6 @@ control:
   grasp_close_threshold: 0.65
   grasp_open_threshold: 0.45
   grasp_debounce_steps: 3
-  grasp_settle_position_tolerance_m: 0.012  # Measured TCP position tolerance before closing the gripper.
-  grasp_settle_timeout_s: 1.8  # Wait budget for measured TCP to settle at the held grasp pose.
-  grasp_leveling_enabled: false  # Level the TCP before closing the gripper when enabled.
-  grasp_rotation_tolerance_deg: 25.0  # IK rotation tolerance for closing the gripper without leveling.
-  grasp_level_rotation_tolerance_deg: 25.0  # Closing tolerance relative to the horizontal TCP reference.
-  gripper_close_delay_s: 0.0  # Delay the first debounced close request in each episode.
   arms:
     right: {}
     left: {}
@@ -87,7 +79,6 @@ episode:
   done_threshold: 0.99
   timeout_s: 120.0
   repeat_delay_s: null  # Set to e.g. 5.0 to repeat after a pause.
-  initial_pose: null
   bimanual_start_policy: delay  # delay | sequential
   bimanual_start_delay_s: 6.0
   bimanual_lead_arm: right

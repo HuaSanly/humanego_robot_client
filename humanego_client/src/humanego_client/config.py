@@ -15,7 +15,11 @@ ARM_SIDES = ("right", "left")
 HAND_EYE_TRANSFORM = "T_optical_from_urdf_camera"
 _LEGACY_ROBOT_KEYS = {
     "active_joint_names", "right_ee_frame", "left_ee_frame", "T_urdf_ee_from_hand",
-    "T_urdf_left_ee_from_hand", "origin_offset_m", "control_offset_baselink_m", "gripper_open_angle_rad",
+    "T_urdf_left_ee_from_hand", "origin_offset_m", "gripper_open_angle_rad",
+}
+_REMOVED_CONTROL_KEYS = {
+    "grasp_settle_position_tolerance_m", "grasp_settle_timeout_s", "grasp_leveling_enabled",
+    "grasp_rotation_tolerance_deg", "grasp_level_rotation_tolerance_deg", "gripper_close_delay_s",
 }
 
 
@@ -47,13 +51,18 @@ def home_joint_config(values: dict) -> dict:
 
 
 def arm_robot_config(robot_cfg: dict, side: str) -> dict:
+    if "control_offset_baselink_m" in robot_cfg:
+        raise ValueError("robot.control_offset_baselink_m has been removed")
     legacy = _LEGACY_ROBOT_KEYS.intersection(robot_cfg)
     if legacy:
         raise ValueError(f"Legacy robot keys {', '.join(sorted(legacy))}; migrate to robot.arms.{{right,left}}")
     arms = robot_cfg.get("arms")
     if side not in ARM_SIDES or not isinstance(arms, dict) or not isinstance(arms.get(side), dict):
         raise ValueError(f"robot.arms.{side} must be a mapping")
-    return arms[side]
+    arm = arms[side]
+    if "control_offset_baselink_m" in arm:
+        raise ValueError(f"robot.arms.{side}.control_offset_baselink_m has been removed")
+    return arm
 
 
 def _merge(defaults, overrides):
@@ -70,7 +79,13 @@ def arm_control_config(control_cfg: dict, side: str) -> dict:
     arms = control_cfg.get("arms", {})
     if not isinstance(arms, dict) or not isinstance(arms.get(side, {}), dict):
         raise ValueError(f"control.arms.{side} must be a mapping")
-    return _merge({key: value for key, value in control_cfg.items() if key != "arms"}, arms.get(side, {}))
+    overrides = arms.get(side, {})
+    for prefix, values in (("control", control_cfg), (f"control.arms.{side}", overrides)):
+        removed = _REMOVED_CONTROL_KEYS.intersection(values)
+        if removed:
+            paths = ", ".join(f"{prefix}.{key}" for key in sorted(removed))
+            raise ValueError(f"Remove unsupported config keys: {paths}")
+    return _merge({key: value for key, value in control_cfg.items() if key != "arms"}, overrides)
 
 
 def load_config(path: str | Path) -> tuple[dict[str, Any], Path]:
@@ -96,12 +111,13 @@ def load_config(path: str | Path) -> tuple[dict[str, Any], Path]:
         if type(angle) not in (int, float) or not np.isfinite(angle) or angle <= 0:
             raise ValueError(f"{prefix}.gripper_open_angle_rad must be finite and positive")
         hand_transform(robot, side)
-        control_offset_baselink(robot, side)
         arm_control_config(config["control"], side)
     resolve_arm_mode(config)
     if config.get("episode") is not None:
         if not isinstance(config["episode"], dict):
             raise ValueError("episode must be a mapping")
+        if "initial_pose" in config["episode"]:
+            raise ValueError("episode.initial_pose has been removed; configure episode.home_joint_positions_rad instead")
         home_joint_config(config["episode"])
     root = config_path.parent
     for key in ("camera_config", "calibration_dir"):
@@ -133,12 +149,6 @@ def hand_transform(robot_cfg: dict, side: str) -> np.ndarray:
     offset = require_finite_matrix(arm.get("origin_offset_m", [0.0] * 3), (3,), f"{prefix}.origin_offset_m")
     transform[:3, 3] += transform[:3, :3] @ offset
     return transform
-
-
-def control_offset_baselink(robot_cfg: dict, side: str) -> np.ndarray:
-    arm = arm_robot_config(robot_cfg, side)
-    return require_finite_matrix(arm.get("control_offset_baselink_m", [0.0] * 3), (3,),
-                                 f"robot.arms.{side}.control_offset_baselink_m")
 
 
 def hand_eye_entry(document: dict, side: str) -> dict:

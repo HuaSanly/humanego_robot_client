@@ -94,7 +94,7 @@ def _save_home(output, frame, joints, arms):
                 raise ValueError(f"{name} feedback {angle:.4f} rad is outside [{low:.4f}, {high:.4f}]")
             targets[name] = angle
     snippet = "".join(comments) + yaml.safe_dump(
-        {"initial_pose": None, "home_joint_positions_rad": joint_targets}, sort_keys=False,
+        {"home_joint_positions_rad": joint_targets}, sort_keys=False,
     )
     output.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=output.parent, delete=False) as stream:

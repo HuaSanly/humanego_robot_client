@@ -5,6 +5,39 @@ import numpy as np
 from .transforms import hand_target_in_base, rotation_distance_rad, validate_transform
 
 
+GRASP_HOLD_TIMEOUT_S = 1.0
+GRASP_STABLE_S = 0.10
+GRASP_STABLE_SPAN = 0.025
+
+
+class GraspHold:
+    """Wait for distinct gripper feedback to show movement followed by stability."""
+
+    def __init__(self, acknowledged_at: float, initial_grasp: float):
+        self.acknowledged_at = acknowledged_at
+        self.required_grasp = min(0.90, initial_grasp + 0.05)
+        self.last_feedback_at = acknowledged_at
+        self.stable_since = None
+        self.low = self.high = 0.0
+
+    def stable(self, grasp: float, feedback_at: float, max_gap_s: float) -> bool:
+        if feedback_at <= self.last_feedback_at:
+            return False
+        if feedback_at - self.last_feedback_at > max_gap_s:
+            self.stable_since = None
+        self.last_feedback_at = feedback_at
+        if grasp < self.required_grasp:
+            self.stable_since = None
+            return False
+        if self.stable_since is None or max(self.high, grasp) - min(self.low, grasp) > GRASP_STABLE_SPAN:
+            self.stable_since = feedback_at
+            self.low = self.high = grasp
+        else:
+            self.low = min(self.low, grasp)
+            self.high = max(self.high, grasp)
+        return feedback_at - self.stable_since >= GRASP_STABLE_S
+
+
 class MotionLimitError(ValueError):
     """A candidate exceeds an existing Cartesian motion limit."""
 
@@ -19,8 +52,7 @@ class ActionSafety:
     def update_camera_transform(self, T_camera_from_base: np.ndarray):
         self.T_camera_from_base = validate_transform(T_camera_from_base, "T_camera_from_base")
 
-    def prepare_action(self, action: np.ndarray, current_hand: np.ndarray, *,
-                       target_offset_base: np.ndarray | None = None, latch: bool = True):
+    def prepare_action(self, action: np.ndarray, current_hand: np.ndarray, *, latch: bool = True):
         if self.closed:
             raise RuntimeError("action safety is latched stopped")
         action = np.asarray(action, dtype=np.float64)
@@ -29,8 +61,6 @@ class ActionSafety:
                 self.stop()
             raise ValueError("policy action must be finite with shape [10]")
         T_base_from_hand = hand_target_in_base(self.T_camera_from_base, action)
-        if target_offset_base is not None:
-            T_base_from_hand[:3, 3] += target_offset_base
         self._validate_position_target(T_base_from_hand, current_hand, latch=latch)
         grasp = float(action[9])
         if not 0 <= grasp <= 1:
@@ -44,16 +74,13 @@ class ActionSafety:
         self.candidate = False
         self.candidate_count = 0
 
-    def debounce_grasp(self, grasp: float, *, allow_close: bool):
+    def debounce_grasp(self, grasp: float) -> float:
         close_th = float(self.config["grasp_close_threshold"])
         open_th = float(self.config["grasp_open_threshold"])
         if open_th >= close_th:
             raise ValueError("grasp open threshold must be below close threshold")
         debounce_steps = max(1, int(self.config["grasp_debounce_steps"]))
         if grasp >= close_th:
-            if not allow_close:
-                self.reset_grasp_debounce()
-                return 0.0, True
             if self.gripper_closed:
                 self.candidate, self.candidate_count = True, 0
             elif self.candidate:
@@ -77,7 +104,7 @@ class ActionSafety:
             # Hysteresis deadband: hold current state without advancing a pending transition.
             self.candidate = self.gripper_closed
             self.candidate_count = 0
-        return float(self.gripper_closed), False
+        return float(self.gripper_closed)
 
     def _reject_limit(self, message: str, *, latch: bool):
         if latch:

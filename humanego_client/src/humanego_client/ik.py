@@ -1,16 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import logging
 import math
 
 import numpy as np
 import xml.etree.ElementTree as ET
 
 from .transforms import validate_transform
-
-
-LOG = logging.getLogger("humanego_client")
 
 
 DAMIAO_JOINTS = (
@@ -36,7 +32,6 @@ LEFT_GRIPPER_COMMAND_INDEX = 19
 RIGHT_GRIPPER_COMMAND_INDEX = 20
 GRIPPER_FEEDBACK_INDEX = {"left": 8, "right": 9}
 GRIPPER_COMMAND_INDEX = {"left": LEFT_GRIPPER_COMMAND_INDEX, "right": RIGHT_GRIPPER_COMMAND_INDEX}
-IK_POSITION_RESIDUAL_TOLERANCE_M = 0.12
 IK_ROTATION_RESIDUAL_TOLERANCE_RAD = 0.20
 TCP_POSITION_TOLERANCE_M = 0.005
 IK_JOINT_STEP_WEIGHT = 0.35
@@ -209,40 +204,6 @@ class ArmIK:
             raise RuntimeError("IKPy forward kinematics returned invalid pose")
         return T
 
-    def solve_joint_target(self, T_base_from_ee: np.ndarray, current: dict[str, float]) -> dict[str, float]:
-        """Return the finite IK solution within the URDF joint bounds."""
-        target = np.asarray(T_base_from_ee, dtype=np.float64)
-        if target.shape != (4, 4) or not np.isfinite(target).all():
-            raise ValueError("IK target must be a finite 4x4 transform")
-        seed = self._seed(current)
-        for name, index in zip(self.active_joint_names, self.active_indices):
-            low, high = self.joint_limits[name]
-            measured = seed[index]
-            if measured < low:
-                seed[index] = math.nextafter(low, high)
-            elif measured > high:
-                seed[index] = math.nextafter(high, low)
-            else:
-                continue
-            LOG.debug(
-                "IK_SEED_CLAMPED joint=%s measured_rad=%.6f seed_rad=%.6f limits_rad=[%.6f, %.6f]",
-                name, measured, seed[index], low, high,
-            )
-        solved = self.chain.inverse_kinematics_frame(target, initial_position=seed, orientation_mode="all")
-        result = {}
-        for name, index in zip(self.active_joint_names, self.active_indices):
-            value = float(solved[index])
-            if not np.isfinite(value):
-                raise ValueError(f"IK result or joint limits are invalid for {name}")
-            low, high = self.joint_limits[name]
-            if not low <= value <= high:
-                raise ValueError(
-                    f"IK solution for {name} exceeds joint limits: "
-                    f"target_rad={value:.4f} limits_rad=[{low:.4f}, {high:.4f}]"
-                )
-            result[name] = value
-        return result
-
     def solve_tcp(
         self, T_base_from_target_tcp: np.ndarray, T_ee_from_tcp: np.ndarray,
         current: dict[str, float], max_delta_rad: float, *, previous: dict[str, float] | None = None,
@@ -401,47 +362,6 @@ class ArmIK:
             rotation_error_rad=rotation_error,
             position_only=False,
         )
-
-    def solve(
-        self, T_base_from_ee: np.ndarray, current: dict[str, float], max_delta_rad: float,
-        *, position_tolerance_m: float = IK_POSITION_RESIDUAL_TOLERANCE_M, report_solution=None,
-    ) -> dict[str, float]:
-        result = self.solve_joint_target(T_base_from_ee, current)
-        for name, value in result.items():
-            if abs(value - current[name]) > max_delta_rad:
-                delta = abs(value - current[name])
-                raise ValueError(
-                    f"IK solution for {name} exceeds per-step joint limit: "
-                    f"delta_rad={delta:.4f} limit_rad={max_delta_rad:.4f}"
-                )
-        actual = self.forward({**current, **result})
-        target = np.asarray(T_base_from_ee, dtype=np.float64)
-        pos_error = np.linalg.norm(actual[:3, 3] - target[:3, 3])
-        rot_delta = actual[:3, :3].T @ target[:3, :3]
-        rot_error = np.arccos(np.clip((np.trace(rot_delta) - 1.0) / 2.0, -1.0, 1.0))
-        if report_solution is not None:
-            report_solution(
-                T_base_from_target_ee=target.tolist(),
-                T_base_from_solved_ee=actual.tolist(),
-                position_error_m=float(pos_error),
-                rotation_error_rad=float(rot_error),
-                position_tolerance_m=position_tolerance_m,
-                rotation_tolerance_rad=IK_ROTATION_RESIDUAL_TOLERANCE_RAD,
-            )
-        if pos_error > position_tolerance_m or rot_error > IK_ROTATION_RESIDUAL_TOLERANCE_RAD:
-            raise RuntimeError(
-                "IK residual too large: "
-                f"position={pos_error:.4f}m (limit={position_tolerance_m:.4f}m) "
-                f"rotation={rot_error:.4f}rad (limit={IK_ROTATION_RESIDUAL_TOLERANCE_RAD:.4f}rad)"
-            )
-        return result
-
-
-class RightArmIK(ArmIK):
-    """Right-arm kinematics for policy control."""
-
-    def __init__(self, urdf_path: str, base_link: str, tip_link: str, active_joint_names: list[str]):
-        super().__init__(urdf_path, base_link, tip_link, active_joint_names)
 
 
 class URDFFrameFK:

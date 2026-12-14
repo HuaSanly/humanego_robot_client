@@ -23,9 +23,10 @@ sys.path.insert(0, str(CALIB_SCRIPTS))
 import solve_hand_eye as solver_cli
 from humanego_client import episode as episode_module
 from humanego_client import main, runtime
+from humanego_client.action_safety import GRASP_HOLD_TIMEOUT_S, GRASP_STABLE_S, ActionSafety
 from humanego_client.cli import apply_arm_mode, parse_args
 from humanego_client.config import (
-    ARM_SIDES, arm_control_config, configured_sides, control_offset_baselink, default_semantics,
+    ARM_SIDES, arm_control_config, configured_sides, default_semantics,
     hand_transform, load_calibrations, load_config, resolve_arm_mode,
 )
 from humanego_client.episode import EpisodeConfig
@@ -82,7 +83,7 @@ def test_symmetric_config_and_cli(config):
 
 @pytest.mark.parametrize("legacy_key", [
     "active_joint_names", "right_ee_frame", "left_ee_frame", "T_urdf_ee_from_hand",
-    "T_urdf_left_ee_from_hand", "origin_offset_m", "control_offset_baselink_m", "gripper_open_angle_rad",
+    "T_urdf_left_ee_from_hand", "origin_offset_m", "gripper_open_angle_rad",
 ])
 def test_rejects_legacy_robot_keys(config, tmp_path, legacy_key):
     path = tmp_path / "client.yaml"
@@ -91,6 +92,39 @@ def test_rejects_legacy_robot_keys(config, tmp_path, legacy_key):
         config[key] = str(config[key])
     _write_yaml(path, config)
     with pytest.raises(ValueError, match=rf"{legacy_key}.*robot\.arms"):
+        load_config(path)
+
+
+@pytest.mark.parametrize("side", [None, *ARM_SIDES])
+def test_rejects_removed_robot_offset(config, tmp_path, side):
+    robot = config["robot"]
+    arm = robot if side is None else robot["arms"][side]
+    arm["control_offset_baselink_m"] = None
+    for key in ("camera_config", "calibration_dir"):
+        config[key] = str(config[key])
+    path = tmp_path / "client.yaml"
+    _write_yaml(path, config)
+    prefix = r"robot" if side is None else rf"robot\.arms\.{side}"
+    with pytest.raises(ValueError, match=rf"{prefix}\.control_offset_baselink_m has been removed"):
+        load_config(path)
+
+
+@pytest.mark.parametrize("key", [
+    "grasp_settle_position_tolerance_m", "grasp_settle_timeout_s", "grasp_leveling_enabled",
+    "grasp_rotation_tolerance_deg", "grasp_level_rotation_tolerance_deg", "gripper_close_delay_s",
+])
+@pytest.mark.parametrize("side", [None, *ARM_SIDES])
+def test_rejects_removed_grasp_config(config, tmp_path, key, side):
+    config["server"]["arm_mode"] = "single_right"
+    control = config["control"]
+    values = control if side is None else control["arms"][side]
+    values[key] = None
+    for path_key in ("camera_config", "calibration_dir"):
+        config[path_key] = str(config[path_key])
+    path = tmp_path / "client.yaml"
+    _write_yaml(path, config)
+    prefix = r"control" if side is None else rf"control\.arms\.{side}"
+    with pytest.raises(ValueError, match=rf"{prefix}\.{key}"):
         load_config(path)
 
 
@@ -103,6 +137,19 @@ def test_rejects_flat_or_incomplete_home(config):
     del incomplete["home_joint_positions_rad"]["left"]["ArmL02_Joint"]
     with pytest.raises(ValueError, match=r"home_joint_positions_rad\.left.*active_joint_names"):
         EpisodeConfig.load(incomplete, "execute", JOINTS)
+
+
+@pytest.mark.parametrize("value", [None, {"face_each_other": True}])
+def test_rejects_removed_initial_pose(config, tmp_path, value):
+    with pytest.raises(ValueError, match=r"episode\.initial_pose has been removed"):
+        EpisodeConfig.load({**config["episode"], "initial_pose": value}, "execute", JOINTS)
+    config["episode"]["initial_pose"] = value
+    for path_key in ("camera_config", "calibration_dir"):
+        config[path_key] = str(config[path_key])
+    path = tmp_path / "client.yaml"
+    _write_yaml(path, config)
+    with pytest.raises(ValueError, match=r"episode\.initial_pose has been removed"):
+        load_config(path)
 
 
 @pytest.mark.parametrize(("mode", "label", "width"), [
@@ -228,7 +275,7 @@ def test_solver_dual_apply_selects_independent_or_joint_matrices(calibration_dir
     assert saved["calibration_metrics"]["joint_reproj_rmse_px"] == 1.5
 
 
-def test_arm_offsets_and_extrinsics_are_independent(config):
+def test_arm_origin_offsets_and_extrinsics_are_independent(config):
     rotation = np.array([[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]])
     measured = {}
     specs = {}
@@ -239,7 +286,7 @@ def test_arm_offsets_and_extrinsics_are_independent(config):
         mount[:3, :3] = rotation
         robot.update(
             T_urdf_ee_from_hand=mount, origin_offset_m=[0.03 * direction, 0., 0.],
-            control_offset_baselink_m=[0.02 * direction, 0., 0.], gripper_open_angle_rad=angle,
+            gripper_open_angle_rad=angle,
         )
         hand = hand_transform(config["robot"], side)
         np.testing.assert_allclose(hand[:3, 3], [0., 0.03 * direction, 0.])
@@ -255,18 +302,24 @@ def test_arm_offsets_and_extrinsics_are_independent(config):
     state, poses = bimanual_observation_state(dict(reversed(list(specs.items()))), {}, feedback, np.eye(3))
     assert state.shape == (20,) and state.dtype == np.float32
     for side, index, expected_x, grasp in (("right", 0, 0.3, 0.75), ("left", 10, -0.3, 0.25)):
-        arm = main._ArmController(side, specs[side], arm_control_config(config["control"], side),
-                                  control_offset_baselink(config["robot"], side))
+        arm = main._ArmController(side, specs[side], arm_control_config(config["control"], side))
         assert state[index] == pytest.approx(expected_x)
         assert state[index + 9] == pytest.approx(grasp)
         arm.safety.update_camera_transform(poses[side]["T_camera_from_base"])
-        target, raw_grasp = arm.safety.prepare_action(state[index:index + 10], measured[side],
-                                                     target_offset_base=arm.control_offset_baselink)
-        np.testing.assert_allclose(target[:3, 3], measured[side][:3, 3] + arm.control_offset_baselink, atol=1e-7)
+        target, raw_grasp = arm.safety.prepare_action(state[index:index + 10], measured[side])
+        np.testing.assert_allclose(target, measured[side], atol=1e-7)
         assert raw_grasp == pytest.approx(grasp)
     single, _ = bimanual_observation_state({"left": specs["left"]}, {}, feedback, np.eye(3))
     np.testing.assert_array_equal(single, state[10:])
 
+
+def test_grasp_debounce_requires_consecutive_threshold_samples(config):
+    control = {**config["control"], "grasp_debounce_steps": 2}
+    safety = ActionSafety(control, np.eye(4))
+    close, open_ = control["grasp_close_threshold"], control["grasp_open_threshold"]
+    deadband = (open_ + close) / 2
+    inputs = [close, deadband, close, close, open_, deadband, open_, open_]
+    assert [safety.debounce_grasp(grasp) for grasp in inputs] == [0., 0., 0., 1., 1., 1., 1., 0.]
 
 
 class _Clock:
@@ -317,7 +370,8 @@ def test_chunk_slicing_and_grasp_replan_are_independent(config, monkeypatch):
     monkeypatch.setattr(runtime, "time", clock)
     monkeypatch.setattr(runtime, "ThreadPoolExecutor", _ManualExecutor)
     episode = EpisodeConfig.load(config["episode"], "execute", JOINTS)
-    runner = runtime.RemoteChunkRunner(_Remote(), config["server"], "pick_cube", "execute", episode=episode)
+    runner = runtime.RemoteChunkRunner(_Remote(), config["server"], "pick_cube", "execute", episode=episode,
+                                       chunk_blend_steps=1)
 
     def sample():
         return {"observation.state": np.zeros(20, dtype=np.float32)}, clock.now - 0.005, {}
@@ -332,6 +386,7 @@ def test_chunk_slicing_and_grasp_replan_are_independent(config, monkeypatch):
     runner.executor.receive()
     runner.request_if_needed(lambda: None)
     np.testing.assert_allclose(runner.pop_action("right").action, 0.2)
+    runner.command_acknowledged("right")
     np.testing.assert_allclose(runner.pop_action("left").action, 0.7)
     assert runner.arm_state("right").done_probability == 0.1
     assert runner.arm_state("left").done_probability == 0.2
@@ -362,10 +417,19 @@ def test_chunk_slicing_and_grasp_replan_are_independent(config, monkeypatch):
     runner.request_if_needed(lambda: None, grasp_paused_sides=("right",))
     np.testing.assert_allclose(runner.pop_action("left").action, 0.7)
 
+    runner.request_if_needed(lambda: ({}, runner.arm_state("right")._grasp_observation_after, {}),
+                             active_sides=("right",))
+    assert len(runner.executor.calls) == 3
     clock.sleep(0.04)
     runner.request_if_needed(sample, active_sides=("right",))
     np.testing.assert_array_equal(runner.request.observation.features["observation.arm_active"], [1., 0.])
-    runner.replan_after_grasp("right", "settle_timeout")
+    runner.executor.receive()
+    runner.request_if_needed(lambda: None, active_sides=("right",))
+    resumed = runner.pop_action("right")
+    assert resumed.blend_steps == 1 and resumed.blend_weight == 0.0 and resumed.old_action is None
+    clock.sleep(0.04)
+    runner.request_if_needed(sample, active_sides=("right",))
+    runner.replan_after_grasp("right", "grasp_closed")
     assert runner.executor.calls[-1][3]["cancelled"]()
     assert runner.arm_state("left").runtime.queue.qsize() > 0
     runner.close("test")
@@ -447,6 +511,8 @@ class _EpisodeRunner:
         self.steps = {side: 0 for side in ARM_SIDES}
         self.requests = []
         self.events = []
+        self.replans = []
+        self.drain_cancellations = []
 
     def timed_out(self):
         return self.clock.now > 13.
@@ -455,7 +521,13 @@ class _EpisodeRunner:
         self.events.append((event, fields))
 
     def finished_draining(self, side):
-        return self.steps[side] >= self.steps_to_drain[side] and not self.close_right
+        return self.steps[side] >= self.steps_to_drain[side]
+
+    def cancel_drain(self, side, reason):
+        self.drain_cancellations.append((side, reason))
+
+    def replan_after_grasp(self, side, reason):
+        self.replans.append((self.clock.now, side, reason, self.steps[side]))
 
     def request_if_needed(self, sample_observation, *, active_sides, grasp_paused_sides):
         self.requests.append((self.clock.now, active_sides, grasp_paused_sides))
@@ -466,6 +538,8 @@ class _EpisodeRunner:
             return None
         self.steps[side] += 1
         x = 0.03 if side == "right" else -0.008 * min(self.steps[side], 8)
+        if self.close_right and side == "right":
+            x *= self.steps[side]
         action = ee_state_in_camera(np.eye(4), _transform(x=x, z=0.4), float(self.close_right and side == "right"))
         return runtime.PolicyStep(action, self.clock.now)
 
@@ -513,7 +587,7 @@ def _controllers(config, *, debounce_steps=3):
             side, ArmObservationSpec(_IK(side), np.eye(4), SimpleNamespace(forward=lambda joints: np.eye(4)),
                                     np.eye(4), angle),
             {**config["control"], "grasp_debounce_steps": debounce_steps},
-            np.zeros(3), dict.fromkeys(JOINTS[side], 0.),
+            home_joints=dict.fromkeys(JOINTS[side], 0.),
         )
         for side, angle in (("right", 0.8), ("left", 1.2))
     }
@@ -560,23 +634,88 @@ def test_start_and_nonblocking_wrap_compose_one_command_per_tick(config, monkeyp
             assert command[left_joint] == 0.
 
 
-def test_grasp_hold_timeout_keeps_last_combined_command(config, monkeypatch):
+@pytest.mark.parametrize("hold_right_open", [False, True], ids=["stable", "timeout"])
+def test_grasp_close_holds_until_replan(config, monkeypatch, caplog, hold_right_open):
     clock = _Clock()
     monkeypatch.setattr(main, "time", clock)
     episode = EpisodeConfig.load({**config["episode"], "bimanual_start_delay_s": 0.}, "execute", JOINTS)
-    arms = _controllers(config, debounce_steps=1)
-    bridge = _Bridge(clock, arms, hold_right_open=True)
-    runner = _EpisodeRunner(clock, close_right=True)
-    camera = SimpleNamespace(left_rectification_rotation=np.eye(3))
-    result = main._play_episode(runner, config, camera, bridge, arms, episode)
-    assert result == "grasp_hold_timeout"
-    assert arms["right"].grasp_pause.hold is not None
-    assert runner.steps["right"] == 1 and runner.steps["left"] > 10
-    assert any(paused == ("right",) for _, _, paused in runner.requests)
-    assert all(phase == "running" for phase in bridge.commands[-1][1].values())
+    arms = _controllers(config, debounce_steps=2)
+    right = arms["right"]
     right_joint = MOTOR_COMMAND_INDEX[JOINTS["right"][0]]
-    assert bridge.command[right_joint] == pytest.approx(0.03)
-    assert bridge.command[GRIPPER_COMMAND_INDEX["right"]] == 0.
+    gripper = GRIPPER_COMMAND_INDEX["right"]
+    bridge = _Bridge(clock, arms, hold_right_open=hold_right_open, sag_slots=[right_joint])
+    bridge.command[gripper] = right.spec.gripper_open_angle
+    runner = _EpisodeRunner(clock, close_right=True, steps_to_drain={"right": 3, "left": 40})
+    camera = SimpleNamespace(left_rectification_rotation=np.eye(3))
+    solve = right.spec.ik.solve_tcp
+    seeds = []
+
+    def solve_tcp(target, hand, joints, max_joint_delta, *, previous):
+        seeds.append(previous)
+        solution = solve(target, hand, joints, max_joint_delta, previous=previous)
+        solution.rotation_error_rad = 0.6
+        return solution
+
+    monkeypatch.setattr(right.spec.ik, "solve_tcp", solve_tcp)
+    send_command = bridge.send_command
+
+    def send(command, mode, *, action_context=None):
+        if len(bridge.commands) == 1:
+            assert right.grasp_hold is None
+        send_command(command, mode, action_context=action_context)
+
+    monkeypatch.setattr(bridge, "send_command", send)
+
+    assert main._play_episode(runner, config, camera, bridge, arms, episode) == "model_done"
+
+    assert runner.drain_cancellations == [("right", "grasp_debounce_pending")]
+    (replanned_at, side, reason, steps_before_replan), = runner.replans
+    assert (side, reason, steps_before_replan) == ("right", "grasp_closed", 2)
+    assert right.grasp_hold is None and runner.steps["right"] == 3
+    assert seeds[1] is not None and seeds[2] is None
+    first, closing = bridge.commands[:2]
+    assert first[2][gripper] == right.spec.gripper_open_angle
+    assert closing[0] - first[0] == pytest.approx(1 / 30)
+    assert closing[2][gripper] == 0.0
+    assert closing[2][right_joint] == pytest.approx(0.06)
+    paused_ticks = [stamp for stamp, _, paused in runner.requests if "right" in paused]
+    assert paused_ticks and min(paused_ticks) > closing[0] and max(paused_ticks) < replanned_at
+    left_joint = MOTOR_COMMAND_INDEX[JOINTS["left"][0]]
+    held = [command for stamp, _, command in bridge.commands if closing[0] <= stamp < replanned_at]
+    assert len({command[left_joint] for command in held}) > 1
+    for command in held:
+        assert command[right_joint] == pytest.approx(0.06)
+        assert command[gripper] == 0.0
+    started, ended = [fields for event, fields in runner.events if event in ("grasp_hold_started", "grasp_hold_ended")]
+    assert started["measured_grasp"] == 0.0
+    assert ended["T_base_from_hand"][0][3] == pytest.approx(0.05)
+    if hold_right_open:
+        assert ended["reason"] == "feedback_timeout"
+        assert ended["measured_grasp"] == 0.0
+        assert ended["elapsed_s"] >= GRASP_HOLD_TIMEOUT_S
+        assert "GRASP_HOLD_TIMEOUT side=right" in caplog.text
+    else:
+        assert ended["reason"] == "feedback_stable"
+        assert ended["measured_grasp"] == 1.0
+        assert GRASP_STABLE_S <= ended["elapsed_s"] < GRASP_HOLD_TIMEOUT_S
+        assert "GRASP_HOLD_TIMEOUT" not in caplog.text
+
+
+def test_record_only_grasp_does_not_pause(config, monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(main, "time", clock)
+    config["control"]["mode"] = "record_only"
+    arms = {"right": _controllers(config, debounce_steps=1)["right"]}
+    episode = EpisodeConfig.load({}, "record_only", {"right": JOINTS["right"]})
+    bridge = _Bridge(clock, arms)
+    runner = _EpisodeRunner(clock, close_right=True, steps_to_drain={"right": 3})
+    camera = SimpleNamespace(left_rectification_rotation=np.eye(3))
+
+    assert main._play_episode(runner, config, camera, bridge, arms, episode) == "model_done"
+
+    assert runner.steps["right"] == 3
+    assert not runner.replans and not any(paused for _, _, paused in runner.requests)
+    assert arms["right"].grasp_hold is None
 
 
 def _arm_slots(side):

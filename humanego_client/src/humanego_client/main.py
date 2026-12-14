@@ -8,24 +8,14 @@ import time
 
 import numpy as np
 
-from .action_safety import ActionSafety, MotionLimitError
+from .action_safety import GRASP_HOLD_TIMEOUT_S, GRASP_STABLE_S, ActionSafety, GraspHold, MotionLimitError
 from .camera import BufferedStereoCamera
 from .cli import apply_arm_mode, apply_control_mode, parse_args
 from .config import (
-    arm_control_config, arm_robot_config, configured_sides, control_offset_baselink, load_calibrations,
+    arm_control_config, arm_robot_config, configured_sides, load_calibrations,
     load_config, load_yaml, resolve_arm_mode,
 )
 from .episode import EpisodeConfig, initialize_arms, move_arms, wait_for_stable_feedback
-from .grasp_leveling import (
-    GRASP_HOLD_TIMEOUT_S,
-    GRASP_LEVELING_STEPS,
-    GRASP_PREVIEW_STEPS,
-    GRASP_SETTLE_POSITION_TOLERANCE_M,
-    GRASP_SETTLE_TIMEOUT_S,
-    GRASP_STABLE_S,
-    GraspHold,
-    GraspLeveling,
-)
 from .ik import (
     IK_ROTATION_RESIDUAL_TOLERANCE_RAD,
     GRIPPER_FEEDBACK_INDEX,
@@ -40,7 +30,7 @@ from .remote import CHUNK_MERGE, connect_remote
 from .ros_bridge import FeedbackUnavailable, RosBridgeClient
 from .runtime import RemoteChunkRunner
 from .trace import LOG_FORMAT, RunTrace
-from .transforms import blend_tcp_targets, rotation_distance_rad, urdf_ee_target_from_hand
+from .transforms import blend_tcp_targets, urdf_ee_target_from_hand
 
 LOG = logging.getLogger("humanego_client")
 DEFAULT_LOG_DIR = Path(__file__).resolve().parents[2] / "runs" / "client_logs"
@@ -92,7 +82,7 @@ def _solve_policy_tcp(runner, arm, target_hand, current_hand, joint_values, prev
     return solution
 
 
-def _transition_target(runner, arm, step, model_target, last_tcp, current_tcp, target_offset_base,
+def _transition_target(runner, arm, step, model_target, last_tcp, current_tcp,
                        *, last_tcp_source="last_published_tcp"):
     side, safety = arm.side, arm.safety
     target = model_target
@@ -103,9 +93,7 @@ def _transition_target(runner, arm, step, model_target, last_tcp, current_tcp, t
         source = last_tcp_source
         if step.old_action is not None:
             try:
-                previous, _ = safety.prepare_action(
-                    step.old_action, current_tcp, target_offset_base=target_offset_base, latch=False,
-                )
+                previous, _ = safety.prepare_action(step.old_action, current_tcp, latch=False)
                 source = "old_chunk"
                 old_provenance = step.old_source
             except ValueError:
@@ -124,19 +112,9 @@ def _transition_target(runner, arm, step, model_target, last_tcp, current_tcp, t
 
 
 @dataclass
-class _GraspPause:
-    started_at: float
-    T_base_from_tcp: np.ndarray
-    rotation_tolerance_rad: float
+class _GraspHold:
     joints: dict[str, float]
-    close_at: float | None = None
-    hold: GraspHold | None = None
-
-    def settle_deadline(self, timeout_s, feedback_budget_s):
-        deadline = self.started_at + timeout_s
-        if self.close_at is not None:
-            deadline = max(deadline, self.close_at + feedback_budget_s)
-        return deadline
+    hold: GraspHold
 
 
 @dataclass
@@ -144,7 +122,6 @@ class _ArmController:
     side: str
     spec: ArmObservationSpec
     control: dict
-    control_offset_baselink: np.ndarray
     home_joints: dict[str, float] = field(default_factory=dict)
     phase: str = "running"
     wrap_hold_joints: dict[str, float] | None = None
@@ -153,47 +130,16 @@ class _ArmController:
     last_tcp: np.ndarray | None = None
     last_tcp_source: str = "last_published_tcp"
     last_grasp: float = 0.0
-    first_gripper_close_sent: bool = False
-    grasp_pause: _GraspPause | None = None
-    record_close_at: float | None = None
+    grasp_hold: _GraspHold | None = None
     safety: ActionSafety = field(init=False)
-    leveling: GraspLeveling | None = field(init=False)
 
     def __post_init__(self):
         control = self.control
         self.safety = ActionSafety(control, np.eye(4))
-        self.grasp_open_threshold = float(control["grasp_open_threshold"])
         self.grasp_close_threshold = float(control["grasp_close_threshold"])
-        self.grasp_debounce_steps = int(control["grasp_debounce_steps"])
-        enabled = control.get("grasp_leveling_enabled", False)
-        if type(enabled) is not bool:
-            raise ValueError(f"control.arms.{self.side}.grasp_leveling_enabled must be a boolean")
-        self.leveling = GraspLeveling(
-            self.grasp_open_threshold, self.grasp_close_threshold, float(control["max_rotation_step_rad"]),
-            self.grasp_debounce_steps,
-        ) if enabled else None
         self.chunk_blend_steps = control.get("chunk_blend_steps", 8)
         if type(self.chunk_blend_steps) is not int or self.chunk_blend_steps < 0:
             raise ValueError(f"control.arms.{self.side}.chunk_blend_steps must be a nonnegative integer")
-        self.grasp_rotation_tolerance_rad = self._rotation_tolerance("grasp_rotation_tolerance_deg")
-        self.grasp_level_rotation_tolerance_rad = self._rotation_tolerance("grasp_level_rotation_tolerance_deg")
-        self.gripper_close_delay_s = float(control.get("gripper_close_delay_s", 0.0))
-        self.grasp_settle_timeout_s = float(control.get("grasp_settle_timeout_s", GRASP_SETTLE_TIMEOUT_S))
-        self.grasp_settle_tolerance_m = float(control.get(
-            "grasp_settle_position_tolerance_m", GRASP_SETTLE_POSITION_TOLERANCE_M,
-        ))
-        if not math.isfinite(self.gripper_close_delay_s) or self.gripper_close_delay_s < 0:
-            raise ValueError(f"control.arms.{self.side}.gripper_close_delay_s must be finite and non-negative")
-        if not all(math.isfinite(value) and value > 0 for value in (
-            self.grasp_settle_timeout_s, self.grasp_settle_tolerance_m,
-        )):
-            raise ValueError(f"control.arms.{self.side} requires finite positive grasp settle timeout and tolerance")
-
-    def _rotation_tolerance(self, key):
-        degrees = float(self.control.get(key, 25.0))
-        if not 0 < degrees <= 180:
-            raise ValueError(f"control.arms.{self.side}.{key} must be in (0, 180]")
-        return math.radians(degrees)
 
     def measured_joints(self, joints):
         return {name: joints[name] for name in self.spec.ik.active_joint_names}
@@ -204,12 +150,12 @@ class _ArmController:
         self.wrap_started_at = now if phase in ("wrap_open", "wrap_home") else None
 
     def command_targets(self):
+        if self.grasp_hold is not None:
+            return self.grasp_hold.joints, 1.0
         if self.phase == "wrap_open":
             return self.wrap_hold_joints, 0.0
         if self.phase in ("waiting_start", "wrap_home", "done"):
             return self.home_joints, 0.0
-        if self.grasp_pause is not None:
-            return self.grasp_pause.joints, self.last_grasp
         return self.previous_joints, self.last_grasp if self.previous_joints is not None else None
 
 
@@ -228,7 +174,7 @@ def _start_waiting_arms(runner, arms, episode, now, started_at):
 
 
 def _advance_wrap(runner, arm, episode, joints, feedback, feedback_at, now, execute):
-    if arm.phase == "running" and arm.grasp_pause is None and runner.finished_draining(arm.side):
+    if arm.phase == "running" and arm.grasp_hold is None and runner.finished_draining(arm.side):
         arm.wrap_hold_joints = (
             dict(arm.previous_joints) if arm.previous_joints is not None else arm.measured_joints(joints)
         )
@@ -263,139 +209,38 @@ def _grasp_trace(runner, arm, event, **fields):
     runner.trace_event(event, side=arm.side, **fields, **(runner.arm_state(arm.side).last_action_trace or {}))
 
 
-def _reset_grasp_attempt(runner, arm, reason):
-    arm.grasp_pause = None
-    arm.safety.reset_grasp_debounce()
-    if arm.leveling is not None:
-        arm.leveling.close_requested = False
-    runner.replan_after_grasp(arm.side, reason)
+def _advance_grasp_hold(runner, arm, pose, gripper_at, max_state_age, now):
+    hold = arm.grasp_hold.hold
+    measured_grasp = pose["measured_grasp"]
+    elapsed = now - hold.acknowledged_at
+    if gripper_at is not None and hold.stable(measured_grasp, gripper_at, max_state_age):
+        reason = "feedback_stable"
+    elif elapsed >= GRASP_HOLD_TIMEOUT_S:
+        reason = "feedback_timeout"
+        LOG.warning("GRASP_HOLD_TIMEOUT side=%s elapsed_s=%.3f measured_grasp=%.3f", arm.side, elapsed, measured_grasp)
+    else:
+        return
+
+    measured_tcp = pose["T_base_from_hand"]
+    _grasp_trace(runner, arm, "grasp_hold_ended", reason=reason, measured_grasp=measured_grasp,
+                 elapsed_s=elapsed, T_base_from_hand=measured_tcp.tolist())
+    arm.grasp_hold = None
+    arm.last_tcp, arm.last_tcp_source = measured_tcp, "measured_tcp_after_grasp"
+    runner.replan_after_grasp(arm.side, "grasp_closed")
 
 
-def _check_grasp_deadlines(runner, arms, now, feedback_budget_s):
-    for arm in arms.values():
-        pause = arm.grasp_pause
-        if pause is None:
-            continue
-        if pause.hold is not None:
-            if now - pause.hold.acknowledged_at >= GRASP_HOLD_TIMEOUT_S:
-                _grasp_trace(runner, arm, "grasp_hold_ended", reason="feedback_timeout")
-                return True
-        elif now >= pause.settle_deadline(arm.grasp_settle_timeout_s, feedback_budget_s):
-            _grasp_trace(runner, arm, "grasp_settle_ended", reason="settle_timeout")
-            _reset_grasp_attempt(runner, arm, "settle_timeout")
-    return False
-
-
-def _advance_grasp(runner, arm, pose, feedback_state, feedback_at, max_state_age):
-    pause = arm.grasp_pause
-    measured = pose["T_base_from_hand"]
-    grasp = pose["measured_grasp"]
-    if pause.hold is not None:
-        gripper_at = feedback_state["motor_feedback_at"]["feetech"]
-        if pause.hold.stable(grasp, gripper_at, max_state_age):
-            _grasp_trace(runner, arm, "grasp_hold_ended", reason="feedback_stable", measured_grasp=grasp,
-                         elapsed_s=gripper_at - pause.hold.acknowledged_at, T_base_from_hand=measured.tolist())
-            arm.grasp_pause = None
-            if arm.leveling is not None:
-                arm.leveling.closing_finished = True
-            arm.last_tcp, arm.last_tcp_source = measured, "measured_tcp_after_grasp"
-            # Keep publishing the held joints and gripper until a fresh chunk is ready.
-            runner.replan_after_grasp(arm.side, "grasp_closed")
-        return None
-
-    now = time.monotonic()
-    rotation_error = rotation_distance_rad(measured, pause.T_base_from_tcp)
-    position_error = float(np.linalg.norm(measured[:3, 3] - pause.T_base_from_tcp[:3, 3]))
-    reason = None
-    if feedback_at <= pause.started_at:
-        reason = "waiting_for_held_pose_feedback"
-    elif now - feedback_at > max_state_age:
-        reason = "grasp_feedback_stale"
-    elif rotation_error > pause.rotation_tolerance_rad:
-        reason = "grasp_feedback_rotation_residual"
-    elif position_error > arm.grasp_settle_tolerance_m:
-        reason = "grasp_feedback_position_residual"
-    if reason is not None:
-        pause.close_at = None
-        _grasp_trace(runner, arm, "grasp_deferred", reason=reason, playback_paused=True,
-                     feedback_age_s=now - feedback_at, feedback_rotation_error_rad=rotation_error,
-                     feedback_position_error_m=position_error, position_tolerance_m=arm.grasp_settle_tolerance_m,
-                     rotation_tolerance_rad=pause.rotation_tolerance_rad)
-        return None
-    if pause.close_at is None:
-        pause.close_at = now + (0.0 if arm.first_gripper_close_sent else arm.gripper_close_delay_s)
-    if now < pause.close_at:
-        return None
-    arm.last_grasp = 1.0
-    return {
-        "grasp_close_only": True, "target_grasp": 1.0, "feedback_position_error_m": position_error,
-        "feedback_rotation_error_rad": rotation_error, "T_base_from_target_hand": pause.T_base_from_tcp.tolist(),
-    }
-
-
-def _grasp_target(runner, arm, solution, pose, raw_grasp, model_target, level_reference, step,
-                  execute, feedback_at, max_state_age):
-    grasp_rotation_error = solution.rotation_error_rad
-    if not arm.last_grasp and (level_reference is not None or step.blend_weight < 1.0):
-        reference = level_reference if level_reference is not None else model_target
-        grasp_rotation_error = rotation_distance_rad(solution.T_base_from_tcp, reference)
-    tolerance = (arm.grasp_level_rotation_tolerance_rad if level_reference is not None
-                 else arm.grasp_rotation_tolerance_rad)
-    grasp, deferred = arm.safety.debounce_grasp(
-        raw_grasp, allow_close=(level_reference is not None or bool(arm.last_grasp) or grasp_rotation_error <= tolerance),
-    )
-    reason = "tcp_rotation_residual" if deferred else None
-    feedback_rotation_error = None
-    if level_reference is not None and grasp and not arm.last_grasp:
-        if grasp_rotation_error > tolerance:
-            reason = "level_ik_rotation_residual"
-        elif not execute:
-            feedback_rotation_error = rotation_distance_rad(pose["T_base_from_hand"], level_reference)
-            if time.monotonic() - feedback_at > max_state_age:
-                reason = "level_feedback_stale"
-            elif feedback_rotation_error > tolerance:
-                reason = "level_feedback_rotation_residual"
-        if reason is not None:
-            grasp = 0.0
-    if reason is not None:
-        _grasp_trace(runner, arm, "grasp_deferred", reason=reason, requested_grasp=raw_grasp,
-                     ik_rotation_error_rad=grasp_rotation_error, feedback_rotation_error_rad=feedback_rotation_error,
-                     rotation_tolerance_rad=tolerance)
-    close = bool(grasp) and not arm.last_grasp
-    if execute and not arm.last_grasp and not close and (reason or raw_grasp >= arm.grasp_close_threshold):
-        runner.cancel_drain(arm.side, reason or "grasp_debounce_pending")
-    return grasp, close and execute, grasp_rotation_error, tolerance
-
-
-def _prepare_arm_action(runner, arm, pose, joints, *, execute, feedback_at, max_state_age, max_observation_age):
+def _prepare_arm_action(runner, arm, pose, joints, *, execute):
     step = runner.pop_action(arm.side)
     if step is None:
         return None
     current = pose["T_base_from_hand"]
-    offset = arm.control_offset_baselink
     try:
-        model, raw_grasp = arm.safety.prepare_action(step.action, current, target_offset_base=offset)
-        transition = _transition_target(runner, arm, step, model, arm.last_tcp, current, offset,
-                                        last_tcp_source=arm.last_tcp_source)
+        model, raw_grasp = arm.safety.prepare_action(step.action, current)
+        target = _transition_target(runner, arm, step, model, arm.last_tcp, current,
+                                    last_tcp_source=arm.last_tcp_source)
     except ValueError as exc:
         _grasp_trace(runner, arm, "action_rejected", stage="safety", error=type(exc).__name__)
         raise
-    target, level_reference = transition, None
-    if arm.leveling is not None and not (arm.last_tcp_source == "measured_tcp_after_grasp" and step.blend_weight == 0.0):
-        preview_close = False
-        if not arm.last_grasp and raw_grasp < arm.grasp_close_threshold:
-            upcoming = runner.upcoming_grasps(arm.side, GRASP_PREVIEW_STEPS)
-            preview_close = any(min(a, b) >= arm.grasp_close_threshold for a, b in zip(upcoming, upcoming[1:]))
-        target, level_reference, weight = arm.leveling.target(
-            transition, current, raw_grasp, commanded_closed=bool(arm.last_grasp),
-            measured_grasp=pose["measured_grasp"], preview_close=preview_close,
-        )
-        if target is not transition and runner.trace is not None:
-            _grasp_trace(runner, arm, "grasp_leveling", weight=weight, preview_close=preview_close,
-                         T_base_from_input_tcp=transition.tolist(), T_base_from_leveled_tcp=target.tolist())
-    if not arm.last_grasp and raw_grasp <= arm.grasp_open_threshold:
-        arm.safety.reset_grasp_debounce()
-        arm.record_close_at = None
     solution = _solve_policy_tcp(
         runner, arm, target, current, joints,
         None if arm.last_tcp_source == "measured_tcp_after_grasp" else arm.previous_joints,
@@ -403,41 +248,19 @@ def _prepare_arm_action(runner, arm, pose, joints, *, execute, feedback_at, max_
     if solution is None:
         if not arm.last_grasp:
             arm.safety.reset_grasp_debounce()
-        arm.record_close_at = None
         return None
-    grasp, pause, rotation_error, tolerance = _grasp_target(
-        runner, arm, solution, pose, raw_grasp, model, level_reference, step, execute, feedback_at, max_state_age,
-    )
-    now = time.monotonic()
-    source_expires_at = step.captured_at + max_observation_age
-    if pause and now >= source_expires_at:
-        runner.arm_state(arm.side).actions_abandoned += 1
-        _grasp_trace(runner, arm, "action_rejected", stage="dispatch", reason="grasp_source_expired")
-        _reset_grasp_attempt(runner, arm, "grasp_source_expired")
-        return None
-    if pause:
-        grasp = 0.0
-        arm.grasp_pause = _GraspPause(
-            now, solution.T_base_from_tcp, min(tolerance, IK_ROTATION_RESIDUAL_TOLERANCE_RAD), solution.joints,
-        )
-    elif grasp and not arm.last_grasp and not arm.first_gripper_close_sent and arm.gripper_close_delay_s > 0:
-        if arm.record_close_at is None:
-            arm.record_close_at = now + arm.gripper_close_delay_s
-        grasp = float(now >= arm.record_close_at)
-    else:
-        arm.record_close_at = None
+
+    grasp = arm.safety.debounce_grasp(raw_grasp)
+    if execute and not arm.last_grasp and grasp == 0.0 and raw_grasp >= arm.grasp_close_threshold:
+        runner.cancel_drain(arm.side, "grasp_debounce_pending")
+    start_hold = execute and bool(grasp) and not arm.last_grasp
     arm.previous_joints = solution.joints
     arm.last_tcp, arm.last_tcp_source = solution.T_base_from_tcp, "last_published_tcp"
-    if target is not transition:
-        arm.last_tcp = transition.copy()
-        arm.last_tcp[:3, 3] = solution.T_base_from_tcp[:3, 3]
-        arm.last_tcp_source = "last_unleveled_tcp"
     arm.last_grasp = grasp
     return {
         "T_base_from_target_hand": target.tolist(), "target_grasp": grasp,
-        "grasp_settle_started": pause, "ik_rotation_error_rad": rotation_error, "source_expires_at_s": source_expires_at,
+        "grasp_hold_started": start_hold, "ik_rotation_error_rad": solution.rotation_error_rad,
     }
-
 
 
 def _play_episode(runner, config, camera, bridge, arms, episode, *, command_hold: MotorCommandHold | None = None):
@@ -455,6 +278,7 @@ def _play_episode(runner, config, camera, bridge, arms, episode, *, command_hold
                 arm.change_phase(runner, "waiting_start", started_at)
     last_observation_frame_at = -math.inf
     last_feedback_at = None
+    poses = {}
 
     def sample_observation():
         nonlocal last_observation_frame_at
@@ -487,8 +311,6 @@ def _play_episode(runner, config, camera, bridge, arms, episode, *, command_hold
         next_tick += period
         if next_tick <= now:
             next_tick = now + period
-        if _check_grasp_deadlines(runner, arms, now, max(period, max_state_age)):
-            return "grasp_hold_timeout"
         for arm in arms.values():
             if arm.wrap_started_at is not None and now - arm.wrap_started_at >= episode.reset_timeout_s:
                 raise TimeoutError(f"{arm.side} arm timed out in {arm.phase}")
@@ -497,13 +319,16 @@ def _play_episode(runner, config, camera, bridge, arms, episode, *, command_hold
         except FeedbackUnavailable as exc:
             runner.trace_event("observation_dropped", reason="feedback_unavailable")
             LOG.debug("OBS_DROPPED reason=%s", exc)
+            # Keep the deadline even if the bridge cannot provide fresh feedback.
+            feedback_checked_at = time.monotonic()
+            for side, arm in arms.items():
+                if arm.grasp_hold is not None:
+                    _advance_grasp_hold(runner, arm, poses[side], None, max_state_age, feedback_checked_at)
             continue
         feedback = feedback_state["feedback"]
         feedback_at = min(feedback_state.get("motor_feedback_at", {}).values(), default=feedback_state["captured_at"])
         joints = joint_feedback_map(feedback)
         state_vec, poses = bimanual_observation_state(specs, joints, feedback, camera.left_rectification_rotation)
-        if _check_grasp_deadlines(runner, arms, time.monotonic(), max(period, max_state_age)):
-            return "grasp_hold_timeout"
         if runner.trace is not None and feedback_state["captured_at"] != last_feedback_at:
             last_feedback_at = feedback_state["captured_at"]
             runner.trace_event(
@@ -524,58 +349,25 @@ def _play_episode(runner, config, camera, bridge, arms, episode, *, command_hold
                     # Record-only episodes may have no configured home.
                     arm.home_joints = arm.measured_joints(joints)
                 _advance_wrap(runner, arm, episode, joints, feedback, feedback_at, now, execute)
-            if arm.grasp_pause is not None:
-                close = _advance_grasp(runner, arm, pose, feedback_state, feedback_at, max_state_age)
-                if close is not None:
-                    actions[side] = close
+            if arm.grasp_hold is not None:
+                _advance_grasp_hold(
+                    runner, arm, pose, feedback_state["motor_feedback_at"]["feetech"], max_state_age, time.monotonic(),
+                )
         if episode is not None:
             _start_waiting_arms(runner, arms, episode, now, started_at)
         active = tuple(side for side, arm in arms.items() if arm.phase == "running")
-        paused = tuple(side for side in active if arms[side].grasp_pause is not None)
+        paused = tuple(side for side in active if arms[side].grasp_hold is not None)
         runner.request_if_needed(sample_observation, active_sides=active, grasp_paused_sides=paused)
-        previous_targets = {}
         for side in active:
             if side in paused or runner.timed_out():
                 continue
-            arm = arms[side]
-            previous_targets[side] = arm.previous_joints, arm.last_tcp, arm.last_tcp_source
-            action = _prepare_arm_action(
-                runner, arm, poses[side], joints, execute=execute, feedback_at=feedback_at,
-                max_state_age=max_state_age, max_observation_age=max_observation_age,
-            )
+            action = _prepare_arm_action(runner, arms[side], poses[side], joints, execute=execute)
             if action is not None:
                 actions[side] = action
         if runner.timed_out():
-            for side, action in actions.items():
-                if not action.get("grasp_close_only"):
-                    runner.arm_state(side).actions_abandoned += 1
-            break
-        dispatch_at = time.monotonic()
-        for side, arm in arms.items():
-            pause = arm.grasp_pause
-            if pause is not None and pause.hold is not None and dispatch_at - pause.hold.acknowledged_at >= GRASP_HOLD_TIMEOUT_S:
-                _grasp_trace(runner, arm, "grasp_hold_ended", reason="feedback_timeout")
-                return "grasp_hold_timeout"
-            action = actions.get(side)
-            if action is None:
-                continue
-            if action.get("grasp_close_only"):
-                if dispatch_at >= pause.settle_deadline(arm.grasp_settle_timeout_s, max(period, max_state_age)):
-                    arm.last_grasp = 0.0
-                    del actions[side]
-                    _grasp_trace(runner, arm, "grasp_settle_ended", reason="settle_timeout")
-                    _reset_grasp_attempt(runner, arm, "settle_timeout")
-                elif dispatch_at - feedback_at > max_state_age:
-                    arm.last_grasp = 0.0
-                    pause.close_at = None
-                    del actions[side]
-                    _grasp_trace(runner, arm, "grasp_deferred", reason="grasp_feedback_stale_at_dispatch")
-            elif action["grasp_settle_started"] and dispatch_at >= action["source_expires_at_s"]:
-                arm.previous_joints, arm.last_tcp, arm.last_tcp_source = previous_targets[side]
-                del actions[side]
+            for side in actions:
                 runner.arm_state(side).actions_abandoned += 1
-                _grasp_trace(runner, arm, "action_rejected", stage="dispatch", reason="grasp_source_expired")
-                _reset_grasp_attempt(runner, arm, "grasp_source_expired")
+            break
         if actions or paused or len(active) != len(arms):
             command = _compose_command(arms, feedback, command_hold)
             bridge.send_command(command, config["control"]["mode"], action_context={
@@ -586,37 +378,18 @@ def _play_episode(runner, config, camera, bridge, arms, episode, *, command_hold
             command_hold.commit(command)
             acknowledged_at = time.monotonic()
             for side, action in actions.items():
-                arm = arms[side]
                 runner.command_acknowledged(side)
-                if action.get("grasp_close_only"):
-                    arm.grasp_pause.hold = GraspHold(acknowledged_at, poses[side]["measured_grasp"])
-                    _grasp_trace(runner, arm, "grasp_hold_started", measured_grasp=poses[side]["measured_grasp"],
-                                 T_base_from_held_tcp=arm.grasp_pause.T_base_from_tcp.tolist(),
-                                 feedback_position_error_m=action["feedback_position_error_m"],
-                                 feedback_rotation_error_rad=action["feedback_rotation_error_rad"])
-                else:
-                    if arm.leveling is not None:
-                        arm.leveling.command_acknowledged()
-                    if action["grasp_settle_started"]:
-                        arm.grasp_pause.started_at = acknowledged_at
-                        _grasp_trace(runner, arm, "grasp_settle_started",
-                                     T_base_from_grasp_tcp=arm.grasp_pause.T_base_from_tcp.tolist(),
-                                     ik_rotation_error_rad=action["ik_rotation_error_rad"],
-                                     grasp_debounce_steps=arm.grasp_debounce_steps,
-                                     source_expires_at_s=action["source_expires_at_s"])
-                arm.first_gripper_close_sent |= bool(arm.last_grasp)
+                if action["grasp_hold_started"]:
+                    arm = arms[side]
+                    measured_grasp = poses[side]["measured_grasp"]
+                    arm.grasp_hold = _GraspHold(arm.previous_joints, GraspHold(acknowledged_at, measured_grasp))
+                    _grasp_trace(runner, arm, "grasp_hold_started", measured_grasp=measured_grasp,
+                                 T_base_from_held_tcp=arm.last_tcp.tolist())
         if all(arm.phase == "done" for arm in arms.values()):
             return "model_done"
         runner.log_queue_summary(active_sides=active, grasp_paused_sides=paused)
 
-    hold_timed_out = False
-    for arm in arms.values():
-        if arm.grasp_pause is not None:
-            holding = arm.grasp_pause.hold is not None
-            hold_timed_out |= holding
-            event = "grasp_hold_ended" if holding else "grasp_settle_ended"
-            _grasp_trace(runner, arm, event, reason="episode_deadline")
-    return "grasp_hold_timeout" if hold_timed_out else "timeout"
+    return "timeout"
 
 
 def run(config_path: str | Path, control_mode: str | None = None, arm_mode: str | None = None):
@@ -646,11 +419,10 @@ def _run(config, *, trace=None):
     stereo, hand_eye = load_calibrations(config["calibration_dir"], sides)
     specs = {side: ArmObservationSpec.from_config(robot, side, hand_eye[side]) for side in sides}
     controls = {side: arm_control_config(control, side) for side in sides}
-    offsets = {side: control_offset_baselink(robot, side) for side in sides}
 
     def new_controllers(home=None):
         return {
-            side: _ArmController(side, spec, controls[side], offsets[side], {} if home is None else home[side])
+            side: _ArmController(side, spec, controls[side], home_joints={} if home is None else home[side])
             for side, spec in specs.items()
         }
 
@@ -665,10 +437,9 @@ def _run(config, *, trace=None):
             action_timeout_s=float(server["action_timeout_s"]), base_frame=robot["base_frame"],
             policy_pose_frame="left_rectified_optical", position_unit="m", joint_unit="rad",
             state_and_action_order=["x", "y", "z", "R00", "R01", "R10", "R11", "R20", "R21", "grasp"],
-            grasp_preview_steps=GRASP_PREVIEW_STEPS, grasp_hold_timeout_s=GRASP_HOLD_TIMEOUT_S,
-            grasp_stable_s=GRASP_STABLE_S, grasp_leveling_steps=GRASP_LEVELING_STEPS,
+            grasp_hold_timeout_s=GRASP_HOLD_TIMEOUT_S, grasp_stable_s=GRASP_STABLE_S,
             arms={side: {
-                "control": arm.control, "control_offset_baselink_m": arm.control_offset_baselink.tolist(),
+                "control": arm.control,
                 "T_urdf_ee_from_hand": arm.spec.hand.tolist(), "urdf_camera_frame": hand_eye[side]["urdf_camera_frame"],
                 "T_optical_from_urdf_camera": arm.spec.T_optical_from_urdf_camera.tolist(),
                 "gripper_open_angle_rad": arm.spec.gripper_open_angle,
@@ -677,7 +448,6 @@ def _run(config, *, trace=None):
     startup_arms = [(spec.ik, spec.hand) for spec in specs.values()]
     open_angles = {side: spec.gripper_open_angle for side, spec in specs.items()}
     home = {side: {} if episode is None else episode.home_joint_positions_rad.get(side, {}) for side in sides}
-    startup_poses = None
     bridge = RosBridgeClient(ipc["endpoint"], int(ipc["timeout_ms"]), trace=trace)
     remote = runner = camera = None
     stop_reason = "normal"
@@ -696,7 +466,7 @@ def _run(config, *, trace=None):
                                              include_head=True)
             command_hold.latch(state["feedback"])
             start = joint_feedback_map(state["feedback"])
-            flat_home, startup_poses = initialize_arms(
+            flat_home = initialize_arms(
                 bridge, startup_arms, {side: arm.safety for side, arm in controllers.items()}, episode, start,
                 max_state_age=max_state_age, open_angles=open_angles, command_hold=command_hold,
             )
@@ -721,10 +491,6 @@ def _run(config, *, trace=None):
             camera.close()
             camera = None
             LOG.info("EPISODE_END round=%d reason=%s", round_index, stop_reason)
-            if stop_reason == "grasp_hold_timeout":
-                runner.trace_event("phase_skipped", phase="reset", reason=stop_reason)
-                LOG.warning("GRASP_HOLD_TIMEOUT keeping the last arm and gripper command")
-                break
             if stop_reason == "timeout" and mode == "execute" and episode is not None:
                 if trace is not None:
                     bridge.trace_context = {"episode_id": round_index, "phase": "reset"}
@@ -732,7 +498,7 @@ def _run(config, *, trace=None):
                 move_arms(
                     bridge, startup_arms, {side: arm.safety for side, arm in controllers.items()}, episode,
                     {name: angle for targets in home.values() for name, angle in targets.items()},
-                    max_state_age=max_state_age, open_angles=open_angles, startup_poses=startup_poses,
+                    max_state_age=max_state_age, open_angles=open_angles,
                     command_hold=command_hold,
                 )
                 runner.trace_event("phase_end", phase="reset", status="complete")

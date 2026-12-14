@@ -232,21 +232,6 @@ class _ArmChunkState:
             )
             raise RuntimeError(f"remote chunk runtime failed: {self.runtime.failure}")
 
-    def upcoming_grasps(self, steps: int) -> list[float]:
-        queue = self.runtime.queue
-        with queue.lock:
-            if queue.queue is None:
-                return []
-            start = queue.last_index
-            sources = queue._provenance_queue[start:start + steps]
-            grasps = queue.queue[start:start + len(sources), 9].tolist()
-        valid = []
-        for grasp, source in zip(grasps, sources, strict=True):
-            if source is None or self.runtime_now - source.capture_time > self.max_observation_age:
-                break
-            valid.append(grasp)
-        return valid
-
     def replan_after_grasp(self, reason: str):
         self._grasp_observation_after = time.monotonic()
         runtime = self.runtime
@@ -726,11 +711,6 @@ class RemoteChunkRunner:
 
     def pop_action(self, side=None):
         return self.arm_state(side).pop_action()
-
-    def upcoming_grasps(self, side=None, steps=None):
-        if steps is None:
-            side, steps = None, side
-        return self.arm_state(side).upcoming_grasps(steps)
 
     def command_acknowledged(self, side=None):
         self.arm_state(side).command_acknowledged()
