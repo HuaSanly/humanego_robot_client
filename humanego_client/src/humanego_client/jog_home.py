@@ -16,6 +16,7 @@ import yaml
 from .action_safety import ActionSafety
 from .config import ARM_SIDES, arm_control_config, arm_robot_config, configured_sides, hand_transform, resolve_arm_mode
 from .episode import wait_for_stable_feedback
+from .head import HeadConfig, initialize_head
 from .ik import (
     ArmIK,
     GRIPPER_FEEDBACK_INDEX,
@@ -131,12 +132,14 @@ def _draw(window, frame, mode, step, measured, status, recording_status=None, *,
     window.refresh()
 
 
-def _run_keys(window, bridge, arms, frame, mode, max_age, output, active_side, *, recording=None, ready=None):
+def _run_keys(window, bridge, arms, frame, mode, max_age, output, active_side, *,
+              recording=None, ready=None, command_hold: MotorCommandHold | None = None):
     step = "1"
     measured = None
     status = "Ready"
     gripper_targets = {"right": None, "left": None}
-    command_hold = MotorCommandHold()
+    if command_hold is None:
+        command_hold = MotorCommandHold()
     window.timeout(100)
     try:
         measured = _read_measured(bridge, max_age, arms[active_side])
@@ -261,14 +264,14 @@ def _run_keys(window, bridge, arms, frame, mode, max_age, output, active_side, *
             curses.flushinp()
 
 
-def _jog_and_record(config, record_dir, jog_args):
+def _jog_and_record(config, record_dir, jog_args, *, command_hold):
     from .recording import record_observations
 
     stop, ready = Event(), Event()
     with ThreadPoolExecutor(max_workers=1) as executor:
         recording = executor.submit(record_observations, config, record_dir, stop, ready)
         try:
-            curses.wrapper(_run_keys, *jog_args, recording=recording, ready=ready)
+            curses.wrapper(_run_keys, *jog_args, recording=recording, ready=ready, command_hold=command_hold)
         except KeyboardInterrupt:
             pass
         finally:
@@ -283,6 +286,7 @@ def jog_home_pose(config, *, output_path: Path, record_dir=None):
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise SystemExit("--jog requires an interactive terminal")
     robot = config["robot"]
+    head_config = HeadConfig.from_robot_config(robot)
     frame = robot["base_frame"]
     arms = {}
     for side in ARM_SIDES:
@@ -293,14 +297,18 @@ def jog_home_pose(config, *, output_path: Path, record_dir=None):
             safety=ActionSafety(arm_control_config(config["control"], side), np.eye(4)),
         )
     ipc = config["ipc"]
-    bridge = RosBridgeClient(ipc["endpoint"], int(ipc["timeout_ms"]))
+    max_age = float(ipc["max_state_age_s"])
+    mode = config["control"]["mode"]
     active_side = configured_sides(resolve_arm_mode(config))[0]
-    jog_args = (bridge, arms, frame, config["control"]["mode"], float(ipc["max_state_age_s"]), output_path, active_side)
+    command_hold = MotorCommandHold()
+    bridge = RosBridgeClient(ipc["endpoint"], int(ipc["timeout_ms"]))
+    jog_args = (bridge, arms, frame, mode, max_age, output_path, active_side)
     try:
+        initialize_head(bridge, head_config, max_state_age=max_age, mode=mode, command_hold=command_hold)
         if record_dir is None:
-            curses.wrapper(_run_keys, *jog_args)
+            curses.wrapper(_run_keys, *jog_args, command_hold=command_hold)
         else:
-            _jog_and_record(config, record_dir, jog_args)
+            _jog_and_record(config, record_dir, jog_args, command_hold=command_hold)
     except KeyboardInterrupt:
         pass
     except (OSError, RuntimeError, ValueError) as exc:

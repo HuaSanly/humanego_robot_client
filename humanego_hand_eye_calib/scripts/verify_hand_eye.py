@@ -16,7 +16,7 @@ from humanego_hand_eye_calib.geometry import depths, projection
 from humanego_hand_eye_calib.gui import hud, open_window, show, stereo_preview
 from humanego_hand_eye_calib.kinematics import FeedbackMonitor, HEAD_JOINTS, RobotKinematics
 from humanego_hand_eye_calib.settings import (
-    CAMERA_FRAME, DEFAULT_DATA, atomic_write, cli, client_config, hand_eye_camera_frame_for_arm,
+    CAMERA_FRAME, DEFAULT_DATA, atomic_write, cli, client_config, ensure_head_initialized, hand_eye_camera_frame_for_arm,
     hand_eye_settings_for_arm, load_settings, load_yaml, nominal_hand_eye, parse_hand_eye_for_arm,
 )
 
@@ -111,6 +111,7 @@ def verify(args, settings, client, hand_eye_by_side, camera_frame_by_side, expec
             print(f"Nominal overlay unavailable: {exc}")
     rectified = args.rectified
     ghost = False
+    ensure_head_initialized(client, skip=args.skip_head_init)
     with ExitStack() as resources:
         camera, source = open_camera(settings["camera"], client, args.config, args.camera_source,
                                      intrinsics_override=None, teleop_calib_override=None)
@@ -187,7 +188,7 @@ def verify(args, settings, client, hand_eye_by_side, camera_frame_by_side, expec
 
 
 def main():
-    parser = cli("Overlay URDF EE and HumanEgo TCP axes on live camera images.", camera=True)
+    parser = cli("Overlay URDF EE and HumanEgo TCP axes on live camera images.", camera=True, head_init=True)
     parser.add_argument("--arm", choices=("right", "left", "both"), default="both")
     parser.add_argument("--hand-eye", type=Path)
     parser.add_argument("--rectified", action="store_true")

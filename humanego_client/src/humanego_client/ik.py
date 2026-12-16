@@ -13,8 +13,14 @@ DAMIAO_JOINTS = (
     "ArmL02_Joint", "ArmL03_Joint", "ArmL04_Joint", "ArmL05_Joint",
     "ArmR02_Joint", "ArmR03_Joint", "ArmR04_Joint", "ArmR05_Joint",
 )
-FEETECH_JOINTS = (
-    "Head02_Joint", "Head03_Joint", "ArmL06_Joint", "ArmL07_Joint",
+HEAD_JOINTS = ("Head02_Joint", "Head03_Joint")
+HEAD_FEEDBACK_INDEX = dict(zip(HEAD_JOINTS, (0, 1)))
+HEAD_COMMAND_INDEX = dict(zip(HEAD_JOINTS, (11, 12)))
+HEAD02_LIMITS = (-1.23, 1.57)
+HEAD03_LIMITS = (-1.0, 1.0)
+_HEAD_COMMAND_SLOTS = list(HEAD_COMMAND_INDEX.values())
+FEETECH_JOINTS = HEAD_JOINTS + (
+    "ArmL06_Joint", "ArmL07_Joint",
     "ArmL08_Joint", "ArmR06_Joint", "ArmR07_Joint", "ArmR08_Joint",
 )
 WAIST_JOINTS = ("FoldingModularJoint02_Joint", "FoldingModularJoint03_Joint", "Trunk_Joint")
@@ -101,8 +107,24 @@ def _apply_gripper_targets(command: np.ndarray, gripper_targets: dict[str, float
 class MotorCommandHold:
     """Hold a feedback baseline or the last successfully sent motor command."""
 
-    def __init__(self) -> None:
+    def __init__(self, head_targets: tuple[float, float] | None = None) -> None:
         self._command: np.ndarray | None = None
+        self._head_targets: tuple[float, float] | None = None
+        if head_targets is not None:
+            self.set_head_targets(*head_targets)
+
+    def set_head_targets(self, yaw_rad: float, pitch_rad: float) -> None:
+        for name, value, (low, high) in zip(HEAD_JOINTS, (yaw_rad, pitch_rad), (HEAD02_LIMITS, HEAD03_LIMITS)):
+            if (isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating))
+                    or not low <= value <= high):
+                raise ValueError(f"{name} target must be finite and within [{low}, {high}] rad")
+        self._head_targets = (float(yaw_rad), float(pitch_rad))
+        if self._command is not None:
+            self._apply_head_targets(self._command)
+
+    def _apply_head_targets(self, command: np.ndarray) -> None:
+        if self._head_targets is not None:
+            command[_HEAD_COMMAND_SLOTS] = self._head_targets
 
     @property
     def current(self) -> np.ndarray | None:
@@ -112,6 +134,7 @@ class MotorCommandHold:
         """Capture the initial feedback, replacing the baseline only when forced."""
         if self._command is None or force:
             self._command = motor_positions_from_feedback(feedback, {})
+            self._apply_head_targets(self._command)
         return self._command.copy()
 
     def compose(self, feedback: dict, joint_targets: dict[str, float],
@@ -125,6 +148,7 @@ class MotorCommandHold:
         if gripper_targets is not None:
             angles = {} if gripper_open_angles is None else gripper_open_angles
             _apply_gripper_targets(command, gripper_targets, angles)
+        self._apply_head_targets(command)
         return command
 
     def commit(self, command: np.ndarray) -> None:
@@ -134,6 +158,7 @@ class MotorCommandHold:
         if positions.shape != (21,) or not np.isfinite(positions).all():
             raise ValueError("command must be a finite 21-motor vector")
         self._command = positions.copy()
+        self._apply_head_targets(self._command)
 
 
 def urdf_chain_elements(urdf_path: str, base_link: str, tip_link: str) -> list[str]:

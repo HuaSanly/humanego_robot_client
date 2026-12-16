@@ -48,10 +48,14 @@
 ./scripts/verify_hand_eye.sh
 ```
 
-设置头部俯仰角度（单位：度，默认 `30`）：
+推理、键盘点动、手眼标定采集与验证共用 `humanego_client/config/client.yaml` 的 `robot.head`。默认偏航 `0°`、俯仰 `30°`。执行模式在启动时等待头部到位，后续推理和点动命令保持配置目标。`record_only` 启动时仅记录目标与实测角度。采集和验证可用 `--skip-head-init` 保留当前头部姿态。
+
+如需通过 ROS 适配器单独设置头部角度，可从仓库根目录执行以下命令。省略角度时使用配置中的目标，`HEAD_TARGET_DEG` 和 `HEAD_YAW_DEG` 可提供默认覆盖值。
 
 ```bash
+./scripts/move_head.sh
 ./scripts/move_head.sh 35
+./scripts/move_head.sh --yaw-deg 10 35 --config humanego_client/config/client.yaml
 ```
 
 ROS 启动脚本自动加载 `ego_ws/devel/setup.bash`，支持仓库位于 `ego_ws` 或 `ego_ws/src` 下。

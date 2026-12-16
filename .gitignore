@@ -9,6 +9,7 @@ test_*
 !/humanego_client/tests/
 /humanego_client/tests/*
 !/humanego_client/tests/test_bimanual_client.py
+!/humanego_client/tests/test_episode.py
 
 # ==========================================
 # 2. Python 临时文件及缓存

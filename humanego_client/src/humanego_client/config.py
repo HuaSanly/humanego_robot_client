@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import deepcopy
+import math
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import yaml
 
+from .ik import HEAD02_LIMITS, HEAD03_LIMITS
 from .transforms import validate_transform
 
 
@@ -20,6 +23,14 @@ _LEGACY_ROBOT_KEYS = {
 _REMOVED_CONTROL_KEYS = {
     "grasp_settle_position_tolerance_m", "grasp_settle_timeout_s", "grasp_leveling_enabled",
     "grasp_rotation_tolerance_deg", "grasp_level_rotation_tolerance_deg", "gripper_close_delay_s",
+}
+_HEAD_DEFAULTS = {
+    "yaw_deg": 0.0,
+    "pitch_deg": 30.0,
+    "settle_tolerance_rad": 0.02,
+    "settle_samples": 8,
+    "settle_timeout_s": 12.0,
+    "publish_hz": 10.0,
 }
 
 
@@ -65,6 +76,41 @@ def arm_robot_config(robot_cfg: dict, side: str) -> dict:
     return arm
 
 
+def head_robot_config(robot_cfg: dict) -> dict:
+    overrides = robot_cfg.get("head", {})
+    if not isinstance(overrides, Mapping):
+        raise ValueError("robot.head must be a mapping")
+    unsupported = overrides.keys() - _HEAD_DEFAULTS.keys()
+    if unsupported:
+        keys = ", ".join(sorted(map(str, unsupported)))
+        raise ValueError(f"Unsupported robot.head keys: {keys}")
+    head = {**_HEAD_DEFAULTS, **overrides}
+    samples = head["settle_samples"]
+    if type(samples) is not int or samples < 1:
+        raise ValueError("robot.head.settle_samples must be an integer >= 1")
+
+    limits = {"yaw_deg": HEAD02_LIMITS, "pitch_deg": HEAD03_LIMITS}
+    for key, value in head.items():
+        if key == "settle_samples":
+            continue
+        if type(value) not in (int, float):
+            raise ValueError(f"robot.head.{key} must be a finite number")
+        try:
+            value = float(value)
+        except OverflowError as exc:
+            raise ValueError(f"robot.head.{key} must be a finite number") from exc
+        if not math.isfinite(value):
+            raise ValueError(f"robot.head.{key} must be a finite number")
+        if key in limits:
+            low, high = limits[key]
+            if not low <= math.radians(value) <= high:
+                raise ValueError(f"robot.head.{key} must be within URDF limits [{low}, {high}] rad")
+        elif value <= 0:
+            raise ValueError(f"robot.head.{key} must be positive")
+        head[key] = value
+    return head
+
+
 def _merge(defaults, overrides):
     result = deepcopy(defaults)
     for key, value in overrides.items():
@@ -97,6 +143,7 @@ def load_config(path: str | Path) -> tuple[dict[str, Any], Path]:
     robot = config.get("robot")
     if not isinstance(robot, dict):
         raise ValueError("robot must be a mapping")
+    robot["head"] = head_robot_config(robot)
     for side in ARM_SIDES:
         arm = arm_robot_config(robot, side)
         prefix = f"robot.arms.{side}"

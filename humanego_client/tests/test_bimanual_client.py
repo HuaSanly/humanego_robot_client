@@ -1,10 +1,12 @@
 from concurrent.futures import Future
 from copy import deepcopy
 from importlib.util import module_from_spec, spec_from_file_location
+import math
 from pathlib import Path
 import shutil
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -22,21 +24,23 @@ sys.path.insert(0, str(CALIB_SCRIPTS))
 
 import solve_hand_eye as solver_cli
 from humanego_client import episode as episode_module
-from humanego_client import main, runtime
+from humanego_client import head, main, ros_bridge, runtime
 from humanego_client.action_safety import GRASP_HOLD_TIMEOUT_S, GRASP_STABLE_S, ActionSafety
 from humanego_client.cli import apply_arm_mode, parse_args
 from humanego_client.config import (
     ARM_SIDES, arm_control_config, configured_sides, default_semantics,
-    hand_transform, load_calibrations, load_config, resolve_arm_mode,
+    hand_transform, head_robot_config, load_calibrations, load_config, resolve_arm_mode,
 )
 from humanego_client.episode import EpisodeConfig
 from humanego_client.ik import (
-    GRIPPER_COMMAND_INDEX, GRIPPER_FEEDBACK_INDEX, LEFT_ARM_JOINTS, MOTOR_COMMAND_INDEX, RIGHT_ARM_JOINTS,
+    GRIPPER_COMMAND_INDEX, GRIPPER_FEEDBACK_INDEX, HEAD02_LIMITS, HEAD03_LIMITS, HEAD_COMMAND_INDEX,
+    HEAD_FEEDBACK_INDEX, HEAD_JOINTS, LEFT_ARM_JOINTS, MOTOR_COMMAND_INDEX, RIGHT_ARM_JOINTS,
     MotorCommandHold, motor_command_from_feedback_multi,
 )
 from humanego_client.observation import ArmObservationSpec, bimanual_observation_state
 from humanego_client.remote import _validate_capabilities
 from humanego_client.transforms import ee_state_in_camera
+from humanego_hand_eye_calib import settings as calib_settings
 from humanego_hand_eye_calib.settings import TRANSFORM_KEY, parse_hand_eye_for_arm
 
 
@@ -79,6 +83,81 @@ def test_symmetric_config_and_cli(config):
     assert configured_sides(resolve_arm_mode(config)) == ("left",)
     configured = arm_control_config({"nested": {"a": 1, "b": 2}, "arms": {"left": {"nested": {"b": 3}}}}, "left")
     assert configured == {"nested": {"a": 1, "b": 3}}
+
+
+def test_head_config_defaults_and_cli_overrides(config, tmp_path):
+    expected = config["robot"].pop("head")
+    assert expected == dict(yaw_deg=0.0, pitch_deg=30.0, settle_tolerance_rad=0.02,
+                            settle_samples=8, settle_timeout_s=12.0, publish_hz=10.0)
+    path = tmp_path / "client.yaml"
+    _write_yaml(path, config)
+    robot = load_config(path)[0]["robot"]
+    assert robot["head"] == expected
+    args = parse_args(["--config", str(path), "--init-head", "--head-yaw-deg", "-10", "--head-pitch-deg", "35"])
+    assert args.init_head and args.config == path
+    result = head.HeadConfig.from_robot_config(robot, yaw_deg=args.head_yaw_deg, pitch_deg=args.head_pitch_deg)
+    assert result.target_rad == (math.radians(-10), math.radians(35))
+    assert robot["head"] == expected
+    assert head.HeadConfig.from_robot_config({"head": {"pitch_deg": 20}}).yaw_deg == 0.0
+
+
+@pytest.mark.parametrize("args", [
+    ["--head-yaw-deg", "5"], ["--head-pitch-deg", "5"], ["--init-head", "--jog"],
+    ["--init-head", "--record-dir", "run"], ["--init-head", "--control-mode", "record_only"],
+])
+def test_head_cli_rejects_conflicting_options(args):
+    with pytest.raises(SystemExit) as error:
+        parse_args(args)
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize("values, message", [
+    (None, "mapping"), ([], "mapping"), ({"hold_source": "feedback"}, "hold_source"),
+    ({"yaw_deg": True}, "yaw_deg"), ({"yaw_deg": -71}, "URDF limits"), ({"yaw_deg": 91}, "URDF limits"),
+    ({"pitch_deg": -58}, "URDF limits"), ({"pitch_deg": 58}, "URDF limits"), ({"pitch_deg": math.nan}, "pitch_deg"),
+    ({"settle_tolerance_rad": 0}, "settle_tolerance_rad"), ({"settle_timeout_s": math.inf}, "settle_timeout_s"),
+    ({"settle_timeout_s": -1}, "settle_timeout_s"), ({"publish_hz": "10"}, "publish_hz"),
+    ({"publish_hz": 0}, "publish_hz"), ({"settle_samples": 0}, "settle_samples"),
+    ({"settle_samples": True}, "settle_samples"), ({"settle_samples": 8.0}, "settle_samples"),
+])
+def test_head_config_rejects_invalid_values(config, tmp_path, values, message):
+    config["robot"]["head"] = values
+    with pytest.raises(ValueError, match=message):
+        head_robot_config(config["robot"])
+    path = tmp_path / "client.yaml"
+    _write_yaml(path, config)
+    with pytest.raises(ValueError, match=message):
+        load_config(path)
+
+
+def test_head_config_urdf_boundaries():
+    for yaw, pitch in zip(HEAD02_LIMITS, HEAD03_LIMITS):
+        result = head.HeadConfig.from_robot_config({}, yaw_deg=math.degrees(yaw), pitch_deg=math.degrees(pitch))
+        assert result.target_rad == pytest.approx((yaw, pitch))
+    with pytest.raises(ValueError, match="URDF limits"):
+        head.HeadConfig.from_robot_config({}, pitch_deg=100)
+
+
+def test_head_only_main_closes_bridge(config, monkeypatch):
+    args = parse_args(["--init-head", "--head-yaw-deg", "12"])
+    bridge = Mock()
+    init = Mock(side_effect=TimeoutError("stalled"))
+    monkeypatch.setattr(main, "parse_args", lambda: args)
+    monkeypatch.setattr(main.logging, "basicConfig", Mock())
+    monkeypatch.setattr(main, "load_config", lambda path: (config, path.parent))
+    monkeypatch.setattr(main, "RosBridgeClient", Mock(return_value=bridge))
+    monkeypatch.setattr(main, "initialize_head", init)
+    run = Mock()
+    monkeypatch.setattr(main, "run", run)
+
+    with pytest.raises(TimeoutError, match="stalled"):
+        main.main()
+
+    init.assert_called_once_with(bridge, head.HeadConfig.from_robot_config(config["robot"], yaw_deg=12),
+                                 max_state_age=config["ipc"]["max_state_age_s"], mode="execute",
+                                 skip_publish_if_settled=False)
+    bridge.close.assert_called_once_with()
+    run.assert_not_called()
 
 
 @pytest.mark.parametrize("legacy_key", [
@@ -765,6 +844,31 @@ def test_motor_command_hold_validates_without_mutating_the_baseline():
     np.testing.assert_array_equal(hold.current, motor_command_from_feedback_multi(sagged, {}, {}, {}))
 
 
+def test_motor_command_hold_pins_head_through_first_compose_latch_and_commit():
+    assert tuple(HEAD_FEEDBACK_INDEX[name] for name in HEAD_JOINTS) == (0, 1)
+    assert [HEAD_COMMAND_INDEX[name] for name in HEAD_JOINTS] == HEAD_SLOTS
+    target = (0.31, -0.41)
+    feedback = {"damiao": np.arange(8) / 100, "feetech": np.arange(10) / 100}
+    shifted = {source: values + 0.03 for source, values in feedback.items()}
+    hold = MotorCommandHold(head_targets=target)
+    np.testing.assert_array_equal(hold.compose(feedback, {})[HEAD_SLOTS], target)
+    assert hold.current is None
+    np.testing.assert_array_equal(hold.latch(feedback)[HEAD_SLOTS], target)
+    command = hold.latch(shifted, force=True)
+    np.testing.assert_array_equal(command[HEAD_SLOTS], target)
+    np.testing.assert_array_equal(command[3:11], shifted["damiao"])
+    command[HEAD_SLOTS] = [0.08, 0.09]
+    hold.commit(command)
+    np.testing.assert_array_equal(command[HEAD_SLOTS], [0.08, 0.09])
+    np.testing.assert_array_equal(hold.compose(feedback, {})[HEAD_SLOTS], target)
+    for invalid in ((math.nan, 0), (math.inf, 0), (0, -1.01), (1.58, 0), (True, 0)):
+        with pytest.raises(ValueError, match="target must be finite"):
+            hold.set_head_targets(*invalid)
+    np.testing.assert_array_equal(hold.current[HEAD_SLOTS], target)
+    hold.set_head_targets(HEAD02_LIMITS[0], HEAD03_LIMITS[1])
+    np.testing.assert_array_equal(hold.current[HEAD_SLOTS], [HEAD02_LIMITS[0], HEAD03_LIMITS[1]])
+
+
 @pytest.mark.parametrize("arm_mode", ["single_right", "single_left"])
 @pytest.mark.parametrize("mode", ["execute", "record_only"])
 def test_single_arm_episode_holds_inactive_motors(config, monkeypatch, arm_mode, mode):
@@ -832,7 +936,8 @@ def _load_module(monkeypatch, name, path):
     return module
 
 
-def test_jog_switch_arms_and_grippers_preserves_held_targets(config, monkeypatch, tmp_path):
+@pytest.mark.parametrize("pin_head", [False, True])
+def test_jog_switch_arms_and_grippers_preserves_held_targets(config, monkeypatch, tmp_path, pin_head):
     curses = SimpleNamespace(error=RuntimeError, KEY_ENTER=343, flushinp=lambda: None)
     monkeypatch.setitem(sys.modules, "curses", curses)
     jog = _load_module(monkeypatch, "humanego_client._test_jog_home", CLIENT / "src/humanego_client/jog_home.py")
@@ -846,11 +951,16 @@ def test_jog_switch_arms_and_grippers_preserves_held_targets(config, monkeypatch
     right_gripper = GRIPPER_COMMAND_INDEX["right"]
     bridge.command[HEAD_SLOTS + [right_gripper, left_gripper]] = [0.11, 0.12, 0.35, arms["left"].gripper_open_angle]
     baseline = bridge.command.copy()
+    kwargs = {}
+    if pin_head:
+        target = head.HeadConfig.from_robot_config(config["robot"]).target_rad
+        kwargs["command_hold"] = MotorCommandHold(head_targets=target)
+        baseline[HEAD_SLOTS] = target
     keys = iter(("d", None, "d", "\t", "d", " ", "g", "h", "x"))
     window = SimpleNamespace(timeout=lambda delay: None, get_wch=lambda: next(keys))
 
     jog._run_keys(window, bridge, arms, "base_link", "execute", 1.0, tmp_path / "home.yaml", "right",
-                  recording=Future(), ready=SimpleNamespace(is_set=lambda: True))
+                  recording=Future(), ready=SimpleNamespace(is_set=lambda: True), **kwargs)
 
     first_right, second_right, left, toggle, opened, closed = [command for _, _, command in bridge.commands]
     left_joints, right_joints = _arm_slots("left"), _arm_slots("right")
@@ -865,6 +975,39 @@ def test_jog_switch_arms_and_grippers_preserves_held_targets(config, monkeypatch
     for command, angle in ((toggle, 0.0), (opened, arms["left"].gripper_open_angle), (closed, 0.0)):
         np.testing.assert_array_equal(command[left_joints + right_joints], left[left_joints + right_joints])
         assert command[left_gripper] == angle
+
+
+@pytest.mark.parametrize("mode, record", [("execute", False), ("execute", True), ("record_only", False)])
+def test_jog_initializes_head_before_entering_controls(config, monkeypatch, tmp_path, mode, record):
+    curses = SimpleNamespace(wrapper=Mock())
+    monkeypatch.setitem(sys.modules, "curses", curses)
+    jog = _load_module(monkeypatch, "humanego_client._test_jog_home", CLIENT / "src/humanego_client/jog_home.py")
+    terminal = SimpleNamespace(isatty=lambda: True)
+    monkeypatch.setattr(jog, "sys", SimpleNamespace(stdin=terminal, stdout=terminal))
+    monkeypatch.setattr(jog, "ArmIK", lambda *args, side: _IK(side))
+    bridge = Mock()
+    monkeypatch.setattr(jog, "RosBridgeClient", Mock(return_value=bridge))
+    record_jog = Mock()
+    monkeypatch.setattr(jog, "_jog_and_record", record_jog)
+    config["control"]["mode"] = mode
+    target_config = head.HeadConfig.from_robot_config(config["robot"])
+
+    def init(client, head_config, *, max_state_age, mode, command_hold):
+        curses.wrapper.assert_not_called()
+        record_jog.assert_not_called()
+        command_hold.set_head_targets(*head_config.target_rad)
+
+    init_head = Mock(side_effect=init)
+    monkeypatch.setattr(jog, "initialize_head", init_head)
+    jog.jog_home_pose(config, output_path=tmp_path / "home.yaml", record_dir=tmp_path / "run" if record else None)
+
+    controls = record_jog if record else curses.wrapper
+    hold = controls.call_args.kwargs["command_hold"]
+    init_head.assert_called_once_with(bridge, target_config, max_state_age=config["ipc"]["max_state_age_s"],
+                                      mode=mode, command_hold=hold)
+    feedback = {"damiao": np.zeros(8), "feetech": np.zeros(10)}
+    np.testing.assert_array_equal(hold.compose(feedback, {})[HEAD_SLOTS], target_config.target_rad)
+    bridge.close.assert_called_once_with()
 
 
 def test_move_arms_holds_other_motors_when_sending_gripper_target(config, monkeypatch):
@@ -891,42 +1034,146 @@ def test_move_arms_holds_other_motors_when_sending_gripper_target(config, monkey
     assert gripper_command[right_gripper] == arm.spec.gripper_open_angle
 
 
-def test_move_head_holds_non_head_targets_until_live_feedback_settles(monkeypatch):
+def test_initialize_head_republishes_fixed_snapshot_and_counts_only_fresh_feedback(monkeypatch):
     clock = _Clock()
-    held_slots = [slot for slot in range(21) if slot not in HEAD_SLOTS]
-    bridge = _Bridge(clock, {}, sag_slots=(slot for slot in held_slots if slot >= 3))
-    bridge.command[3:] = np.arange(3, 21) / 100
-    baseline = bridge.command.copy()
-
-    def publish(message):
-        assert message.name == list(head.COMMAND_NAMES)
-        bridge.send_command(np.asarray(message.position), "execute")
-
-    def snapshot(max_age):
-        feedback = bridge.get_state(max_age, require_motor_timestamps=True)["feedback"]
-        return {source: values.tolist() for source, values in feedback.items()}
-
-    rospy = SimpleNamespace(
-        myargv=lambda: ["move_head.py", "15", "--yaw-deg", "10"], init_node=lambda *args, **kwargs: None,
-        Subscriber=lambda *args, **kwargs: None, Publisher=lambda *args, **kwargs: SimpleNamespace(publish=publish),
-        Rate=lambda hz: SimpleNamespace(sleep=lambda: clock.sleep(1.0 / hz)), is_shutdown=lambda: False,
-        Time=SimpleNamespace(now=clock.monotonic), loginfo=lambda *args: None, loginfo_throttle=lambda *args: None,
-    )
-    msg = SimpleNamespace(JointState=lambda: SimpleNamespace(header=SimpleNamespace()))
-    monkeypatch.setitem(sys.modules, "rospy", rospy)
-    monkeypatch.setitem(sys.modules, "rosgraph", SimpleNamespace())
-    monkeypatch.setitem(sys.modules, "sensor_msgs", SimpleNamespace(msg=msg))
-    monkeypatch.setitem(sys.modules, "sensor_msgs.msg", msg)
-    head = _load_module(monkeypatch, "_test_move_head", CLIENT.parent / "scripts/move_head.py")
     monkeypatch.setattr(head, "time", clock)
-    monkeypatch.setattr(head, "topic_has_publisher", lambda topic: True)
-    monkeypatch.setattr(head, "FeedbackBuffer", lambda: SimpleNamespace(
-        callback=lambda *args: None, snapshot=snapshot, wait_for_snapshot=lambda timeout, max_age: snapshot(max_age),
-    ))
+    head_config = head.HeadConfig.from_robot_config({"head": {"settle_samples": 2}}, yaw_deg=10, pitch_deg=15)
+    target = head_config.target_rad
+    held_slots = [slot for slot in range(21) if slot not in HEAD_SLOTS]
+    baseline = np.r_[np.zeros(3), np.arange(3, 21) / 100]
+    measured = (target[0] + 0.01, target[1] - 0.01)
+    commands = []
+    stamps = iter((-0.01, 0.0, 0.09, 0.09, 0.29, 0.39, None, 0.59, 0.69))
 
-    assert head.main() == 0
+    def read(max_age, *, require_motor_timestamps):
+        assert max_age == 0.1 and require_motor_timestamps
+        offset = next(stamps)
+        if offset is None:
+            raise ros_bridge.FeedbackUnavailable("stale Feetech")
+        feedback = baseline + len(commands) * 0.01
+        feedback[HEAD_SLOTS] = (0.0, 0.0) if offset == 0.29 else measured
+        return {"feedback": {"damiao": feedback[3:11], "feetech": feedback[11:]},
+                "motor_feedback_at": {"damiao": clock.now, "feetech": 10.0 + offset}}
 
-    assert len(bridge.commands) == 1 + head.SETTLE_SAMPLES
-    for _, _, command in bridge.commands:
+    def send(command, mode):
+        assert mode == "execute"
+        commands.append((clock.now, command.copy()))
+
+    hold = MotorCommandHold()
+    result = head.initialize_head(SimpleNamespace(get_state=read, send_command=send), head_config,
+                                  max_state_age=0.1, command_hold=hold)
+
+    assert result == head.HeadInitResult(target, measured, target, moved=True)
+    assert [at for at, _ in commands] == pytest.approx([10.0 + i / head_config.publish_hz for i in range(8)])
+    for _, command in commands:
         np.testing.assert_array_equal(command[held_slots], baseline[held_slots])
-        np.testing.assert_allclose(command[HEAD_SLOTS], np.deg2rad([10, 15]))
+        np.testing.assert_array_equal(command[HEAD_SLOTS], target)
+    np.testing.assert_array_equal(hold.current[HEAD_SLOTS], target)
+
+
+@pytest.mark.parametrize("drift_sample", [None, 0, 1])
+def test_initialize_head_checks_settling_before_publishing(monkeypatch, drift_sample):
+    clock = _Clock()
+    monkeypatch.setattr(head, "time", clock)
+    head_config = head.HeadConfig.from_robot_config({"head": {"settle_samples": 3}})
+    target = head_config.target_rad
+    bridge = _Bridge(clock, {})
+    started_at = clock.now
+    read = bridge.get_state
+    reads = 0
+
+    def read_with_drift(max_age, *, require_motor_timestamps):
+        nonlocal reads
+        state = read(max_age, require_motor_timestamps=require_motor_timestamps)
+        if not bridge.commands:
+            state["feedback"]["feetech"][:2] = (0.0, 0.0) if reads == drift_sample else (0.01, target[1])
+            state["feedback"]["damiao"][:] = reads
+            if drift_sample is None and reads == 1:
+                state["motor_feedback_at"]["feetech"] = started_at - 0.001
+            reads += 1
+        return state
+
+    monkeypatch.setattr(bridge, "get_state", read_with_drift)
+    hold = MotorCommandHold()
+    result = head.initialize_head(bridge, head_config, max_state_age=0.1, command_hold=hold,
+                                  skip_publish_if_settled=True)
+    assert result.held_rad == target
+    if drift_sample is None:
+        assert not result.moved and not bridge.commands
+        assert reads == 4
+        np.testing.assert_array_equal(hold.current[3:11], np.full(8, 3))
+    else:
+        assert result.moved and reads == drift_sample + 1
+        assert bridge.commands[0][0] == pytest.approx(started_at + drift_sample * 0.05)
+        np.testing.assert_array_equal(bridge.commands[0][2][3:11], np.zeros(8))
+    np.testing.assert_array_equal(hold.current[HEAD_SLOTS], target)
+
+
+def test_initialize_head_record_only_retries_feedback_and_pins_target_without_sending(monkeypatch, caplog):
+    clock = _Clock()
+    monkeypatch.setattr(head, "time", clock)
+    feedback = {"damiao": np.zeros(8), "feetech": np.zeros(10)}
+    bridge = Mock()
+    state = {"feedback": feedback, "motor_feedback_at": {"damiao": clock.now, "feetech": clock.now}}
+    bridge.get_state.side_effect = [ros_bridge.FeedbackUnavailable("waiting"), state]
+    head_config = head.HeadConfig.from_robot_config({})
+    hold = MotorCommandHold()
+    result = head.initialize_head(bridge, head_config, max_state_age=0.1, mode="record_only", command_hold=hold)
+
+    assert result == head.HeadInitResult(head_config.target_rad, (0.0, 0.0), head_config.target_rad, moved=False)
+    assert bridge.get_state.call_count == 2
+    bridge.get_state.assert_called_with(0.1, require_motor_timestamps=True)
+    bridge.send_command.assert_not_called()
+    assert "Head measurement differs" in caplog.text
+    np.testing.assert_array_equal(hold.current[HEAD_SLOTS], head_config.target_rad)
+
+
+def test_initialize_head_reports_timeouts_and_rejects_invalid_mode(monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(head, "time", clock)
+    head_config = head.HeadConfig.from_robot_config({"head": {"settle_timeout_s": 0.3}})
+    bridge = Mock()
+    bridge.get_state.side_effect = ros_bridge.FeedbackUnavailable("waiting")
+    with pytest.raises(ValueError, match="unsupported control mode"):
+        head.initialize_head(bridge, head_config, max_state_age=0.1, mode="invalid")
+    bridge.get_state.assert_not_called()
+    with pytest.raises(TimeoutError, match="waiting for fresh head feedback"):
+        head.initialize_head(bridge, head_config, max_state_age=0.1, feedback_wait_s=0.1)
+    bridge.send_command.assert_not_called()
+
+    bridge.get_state.side_effect = lambda *args, **kwargs: {
+        "feedback": {"damiao": np.zeros(8), "feetech": np.zeros(10)},
+        "motor_feedback_at": {"feetech": clock.now - 0.001},
+    }
+    with pytest.raises(TimeoutError, match=r"measured \(0.00, 0.00\) deg, target \(0.00, 30.00\) deg"):
+        head.initialize_head(bridge, head_config, max_state_age=0.1)
+    assert bridge.send_command.called
+
+
+@pytest.mark.parametrize("skip, failure", [(True, False), (False, False), (False, True)])
+def test_calibration_head_initialization(config, monkeypatch, capsys, skip, failure):
+    target_config = head.HeadConfig.from_robot_config(config["robot"])
+    target = target_config.target_rad
+    bridge = Mock()
+    connect = Mock(return_value=bridge)
+    init = Mock(return_value=head.HeadInitResult(target, target, target, moved=False),
+                side_effect=TimeoutError("stalled") if failure else None)
+    monkeypatch.setattr(ros_bridge, "RosBridgeClient", connect)
+    monkeypatch.setattr(head, "initialize_head", init)
+    if failure:
+        with pytest.raises(TimeoutError, match="stalled"):
+            calib_settings.ensure_head_initialized(config)
+    else:
+        calib_settings.ensure_head_initialized(config, skip=skip)
+
+    if skip:
+        connect.assert_not_called()
+        init.assert_not_called()
+    else:
+        ipc = config["ipc"]
+        connect.assert_called_once_with(ipc["endpoint"], ipc["timeout_ms"])
+        init.assert_called_once_with(bridge, target_config, max_state_age=ipc["max_state_age_s"], mode="execute",
+                                     skip_publish_if_settled=True)
+        bridge.close.assert_called_once_with()
+        if not failure:
+            assert "already settled" in capsys.readouterr().out

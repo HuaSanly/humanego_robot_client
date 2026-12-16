@@ -90,6 +90,27 @@ def client_config(settings):
     return client
 
 
+def ensure_head_initialized(client, *, skip: bool = False):
+    if skip:
+        return
+    import_client()
+    from humanego_client.head import HeadConfig, initialize_head
+    from humanego_client.ros_bridge import RosBridgeClient
+
+    head_config = HeadConfig.from_robot_config(client["robot"])
+    ipc = client["ipc"]
+    timeout_ms = integer(ipc.get("timeout_ms", 100), "ipc.timeout_ms")
+    max_age = positive(ipc.get("max_state_age_s", 0.10), "ipc.max_state_age_s")
+    bridge = RosBridgeClient(ipc["endpoint"], timeout_ms)
+    try:
+        result = initialize_head(bridge, head_config, max_state_age=max_age,
+                                 mode="execute", skip_publish_if_settled=True)
+        status = "moved" if result.moved else "already settled"
+        print(f"Head {status} at target yaw={head_config.yaw_deg:g} deg, pitch={head_config.pitch_deg:g} deg")
+    finally:
+        bridge.close()
+
+
 def configured_camera_frame(settings, override=None):
     frame = override or settings.get("camera_frame") or BASE_FRAME
     if frame not in SUPPORTED_CAMERA_FRAMES:
@@ -182,11 +203,13 @@ def atomic_write(path, payload):
             temporary.unlink()
 
 
-def cli(description, *, camera=False, camera_frame=False):
+def cli(description, *, camera=False, camera_frame=False, head_init=False):
     parser = ArgumentParser(description=description)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     if camera:
         parser.add_argument("--camera-source", choices=("direct", "ros", "teleop_ros"))
     if camera_frame:
         parser.add_argument("--camera-frame", choices=SUPPORTED_CAMERA_FRAMES)
+    if head_init:
+        parser.add_argument("--skip-head-init", action="store_true", help="Use the current head pose")
     return parser

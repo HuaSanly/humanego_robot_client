@@ -1,7 +1,9 @@
 # Relative to the package root (one level above this config directory).
 client_config_path: ../humanego_client/config/client.yaml
+# Collection and verification initialize to client.yaml robot.head (also used by inference and jog).
+# Use --skip-head-init to retain the current pose or ./scripts/move_head.sh to initialize separately.
 # Camera reference frame written to hand_eye.yaml:
-#   base_link: fixed-head eye-to-hand (head stays fixed at move_head.sh default; skips head FK).
+#   base_link: fixed-head eye-to-hand at the configured target (no head FK).
 #   EYEL_Link: moving-head mode (transforms through URDF Head02/Head03 FK).
 camera_frame: base_link
 # Optional original URDF hand-eye YAML for the comparison overlay and report.

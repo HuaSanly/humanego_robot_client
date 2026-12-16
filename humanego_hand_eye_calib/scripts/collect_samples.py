@@ -18,8 +18,8 @@ from humanego_hand_eye_calib.gui import hud, open_window, show, stereo_preview
 from humanego_hand_eye_calib.kinematics import FeedbackMonitor, HEAD_JOINTS, RobotKinematics
 from humanego_hand_eye_calib.session import SessionWriter, read_session
 from humanego_hand_eye_calib.settings import (
-    BASE_FRAME, CAMERA_FRAME, DEFAULT_DATA, cli, client_config, configured_camera_frame, integer,
-    load_settings, nominal_hand_eye, positive, reprojection_limit,
+    BASE_FRAME, CAMERA_FRAME, DEFAULT_DATA, cli, client_config, configured_camera_frame,
+    ensure_head_initialized, integer, load_settings, nominal_hand_eye, positive, reprojection_limit,
 )
 
 
@@ -82,6 +82,7 @@ def collect(args, settings, client, output):
     camera_frame = configured_camera_frame(settings, args.camera_frame)
     board = CalibrationBoard(settings["board"])
     kinematics = RobotKinematics(client["robot"], (args.arm,), camera_frame=camera_frame)
+    ensure_head_initialized(client, skip=args.skip_head_init)
     with ExitStack() as resources:
         camera, source = open_camera(settings["camera"], client, args.config, args.camera_source,
                                      intrinsics_override=None, teleop_calib_override=None)
@@ -201,7 +202,7 @@ def collect(args, settings, client, output):
 
 
 def main():
-    parser = cli("Collect eye-to-hand calibration samples.", camera=True, camera_frame=True)
+    parser = cli("Collect eye-to-hand calibration samples.", camera=True, camera_frame=True, head_init=True)
     parser.add_argument("--arm", required=True, choices=("right", "left"))
     parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args()

@@ -16,6 +16,7 @@ from .config import (
     load_config, load_yaml, resolve_arm_mode,
 )
 from .episode import EpisodeConfig, initialize_arms, move_arms, wait_for_stable_feedback
+from .head import HeadConfig, initialize_head
 from .ik import (
     IK_ROTATION_RESIDUAL_TOLERANCE_RAD,
     GRIPPER_FEEDBACK_INDEX,
@@ -413,6 +414,7 @@ def _run(config, *, trace=None):
     sides = configured_sides(arm_mode)
     mode = control["mode"]
     max_state_age = float(ipc["max_state_age_s"])
+    head_config = HeadConfig.from_robot_config(robot)
     names = {side: arm_robot_config(robot, side)["active_joint_names"] for side in sides}
     episode = EpisodeConfig.load(config.get("episode"), mode, names)
     camera_cfg = load_yaml(config["camera_config"])
@@ -435,6 +437,7 @@ def _run(config, *, trace=None):
             chunk_merge=CHUNK_MERGE, refill_s=float(server["refill_seconds"]),
             max_observation_age_s=float(server["max_observation_age_s"]),
             action_timeout_s=float(server["action_timeout_s"]), base_frame=robot["base_frame"],
+            head={"yaw_deg": head_config.yaw_deg, "pitch_deg": head_config.pitch_deg},
             policy_pose_frame="left_rectified_optical", position_unit="m", joint_unit="rad",
             state_and_action_order=["x", "y", "z", "R00", "R01", "R10", "R11", "R20", "R21", "grasp"],
             grasp_hold_timeout_s=GRASP_HOLD_TIMEOUT_S, grasp_stable_s=GRASP_STABLE_S,
@@ -458,13 +461,23 @@ def _run(config, *, trace=None):
                        server_instance_id=remote.instance_id, artifact_identity=remote.artifact_identity,
                        execution_steps=remote.capabilities.execution_steps)
         LOG.info("Connected arm_mode=%s control_mode=%s action_hz=%.2f", arm_mode, mode, float(control["action_hz"]))
+        if trace is not None and mode == "execute":
+            bridge.trace_context = {"episode_id": 1, "phase": "head_init"}
+            trace.emit("phase_start", **bridge.trace_context)
+        head_result = initialize_head(bridge, head_config, max_state_age=max_state_age, mode=mode,
+                                      command_hold=command_hold)
+        if trace is not None and mode == "execute":
+            trace.emit("phase_end", status="complete", target_rad=head_result.target_rad,
+                       measured_rad=head_result.measured_rad, held_rad=head_result.held_rad,
+                       moved=head_result.moved, **bridge.trace_context)
         if episode is not None and mode == "execute":
             if trace is not None:
                 bridge.trace_context = {"episode_id": 1, "phase": "startup"}
                 trace.emit("phase_start", **bridge.trace_context)
             state = wait_for_stable_feedback(bridge, max_state_age, [name for group in names.values() for name in group],
                                              include_head=True)
-            command_hold.latch(state["feedback"])
+            # Refresh the arm and gripper baseline after head motion. The head targets stay pinned.
+            command_hold.latch(state["feedback"], force=True)
             start = joint_feedback_map(state["feedback"])
             flat_home = initialize_arms(
                 bridge, startup_arms, {side: arm.safety for side, arm in controllers.items()}, episode, start,
@@ -545,6 +558,18 @@ def main():
     console = logging.StreamHandler()
     console.setLevel(logging.INFO)
     logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, handlers=[console], force=True)
+    if args.init_head:
+        config, _ = load_config(args.config)
+        head_config = HeadConfig.from_robot_config(config["robot"], yaw_deg=args.head_yaw_deg,
+                                                   pitch_deg=args.head_pitch_deg)
+        ipc = config["ipc"]
+        bridge = RosBridgeClient(ipc["endpoint"], int(ipc["timeout_ms"]))
+        try:
+            initialize_head(bridge, head_config, max_state_age=float(ipc["max_state_age_s"]),
+                            mode="execute", skip_publish_if_settled=False)
+        finally:
+            bridge.close()
+        return
     if args.jog:
         from .jog_home import jog_home_pose
 

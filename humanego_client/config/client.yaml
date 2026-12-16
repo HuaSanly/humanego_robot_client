@@ -29,6 +29,13 @@ ipc:
 robot:
   urdf_path: /home/nvidia/ROS/BRXURDF_ws/src/BRX20260825/urdf/BRX20260825.urdf
   base_frame: base_link
+  head:
+    yaw_deg: 0.0
+    pitch_deg: 30.0
+    settle_tolerance_rad: 0.02
+    settle_samples: 8
+    settle_timeout_s: 12.0
+    publish_hz: 10.0
   arms:
     right:
       active_joint_names: [ArmR02_Joint, ArmR03_Joint, ArmR04_Joint, ArmR05_Joint, ArmR06_Joint, ArmR07_Joint, ArmR08_Joint]
