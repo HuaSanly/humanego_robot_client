@@ -244,7 +244,7 @@ class _ArmChunkState:
         discarded = len(snapshot.provenance)
         self.actions_cleared_for_grasp += discarded
         self._transition = None
-        self._awaiting_grasp_chunk = reason == "grasp_closed"
+        self._awaiting_grasp_chunk = reason in ("grasp_closed", "grasp_opened")
         self.draining = False
         self.done_probability = None
         self.empty_since = None

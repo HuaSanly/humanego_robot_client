@@ -25,7 +25,9 @@ sys.path.insert(0, str(CALIB_SCRIPTS))
 import solve_hand_eye as solver_cli
 from humanego_client import episode as episode_module
 from humanego_client import head, main, ros_bridge, runtime
-from humanego_client.action_safety import GRASP_HOLD_TIMEOUT_S, GRASP_STABLE_S, ActionSafety
+from humanego_client.action_safety import (
+    GRASP_HOLD_TIMEOUT_S, GRASP_OPEN_COMPLETE_THRESHOLD, GRASP_STABLE_S, ActionSafety, GraspHold,
+)
 from humanego_client.cli import apply_arm_mode, parse_args
 from humanego_client.config import (
     ARM_SIDES, arm_control_config, configured_sides, default_semantics,
@@ -401,6 +403,28 @@ def test_grasp_debounce_requires_consecutive_threshold_samples(config):
     assert [safety.debounce_grasp(grasp) for grasp in inputs] == [0., 0., 0., 1., 1., 1., 1., 0.]
 
 
+def test_grasp_hold_open_waits_for_open_threshold_and_stability():
+    with pytest.raises(ValueError, match="target_grasp"):
+        GraspHold(10.0, 1.0, target_grasp=0.5)
+    with pytest.raises(ValueError, match="target_grasp"):
+        GraspHold(10.0, 1.0, target_grasp=False)
+
+    hold = GraspHold(10.0, 1.0, target_grasp=0.0)
+    assert hold.target_grasp == 0.0
+    assert hold.required_grasp == GRASP_OPEN_COMPLETE_THRESHOLD
+    for offset, grasp in ((0.03, 0.75), (0.08, 0.75), (0.14, 0.75), (0.18, 0.45), (0.24, 0.45), (0.30, 0.45)):
+        assert not hold.stable(grasp, 10.0 + offset, 0.10)
+    assert not hold.stable(0.14, 10.34, 0.10)
+    assert not hold.stable(0.012, 10.38, 0.10)
+    assert not hold.stable(0.011, 10.44, 0.10)
+    assert hold.stable(0.010, 10.49, 0.10)
+
+    already_open = GraspHold(20.0, 0.011, target_grasp=0.0)
+    assert not already_open.stable(0.013, 20.04, 0.10)
+    assert not already_open.stable(0.010, 20.09, 0.10)
+    assert already_open.stable(0.012, 20.15, 0.10)
+
+
 class _Clock:
     def __init__(self):
         self.now = 10.0
@@ -511,6 +535,71 @@ def test_chunk_slicing_and_grasp_replan_are_independent(config, monkeypatch):
     runner.replan_after_grasp("right", "grasp_closed")
     assert runner.executor.calls[-1][3]["cancelled"]()
     assert runner.arm_state("left").runtime.queue.qsize() > 0
+    runner.close("test")
+
+
+def test_release_hold_discards_stale_close_chunk_and_blends_post_release(config, monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(runtime, "time", clock)
+    monkeypatch.setattr(runtime, "ThreadPoolExecutor", _ManualExecutor)
+    episode = EpisodeConfig.load(config["episode"], "execute", JOINTS)
+
+    class _ReleaseRemote(_Remote):
+        def __init__(self):
+            self.right_grasp = 0.73
+
+        def infer(self, request, *, on_observation_sent, **kwargs):
+            on_observation_sent()
+            right = torch.full((50, 10), 0.2)
+            right[:, 9] = self.right_grasp
+            left = torch.full((50, 10), 0.7)
+            provenance = ActionProvenance(request.observation.capture_time, request.observation.task)
+            return ActionChunk(None, torch.cat([right, left], dim=1), provenance, 50), self.done
+
+    remote = _ReleaseRemote()
+    runner = runtime.RemoteChunkRunner(remote, config["server"], "pick_cube", "execute", episode=episode,
+                                       chunk_blend_steps=1)
+
+    def sample():
+        return {"observation.state": np.zeros(20, dtype=np.float32)}, clock.now - 0.005, {}
+
+    clock.sleep(0.04)
+    runner.request_if_needed(sample)
+    runner.executor.receive()
+    runner.request_if_needed(lambda: None)
+    assert runner.pop_action("right").action[9] == pytest.approx(0.73)
+    runner.command_acknowledged("right")
+    assert runner.pop_action("left") is not None
+
+    # In-flight pre-release request carries a stale close prediction (0.73).
+    clock.sleep(0.04)
+    runner.request_if_needed(sample)
+    assert len(runner.executor.calls) == 2
+    runner.executor.receive()
+    runner.request_if_needed(lambda: None, grasp_paused_sides=("right",))
+    assert runner.arm_state("right").chunks_received == 1
+    assert runner.arm_state("left").chunks_received == 2
+
+    # Release hold completes -> old queue cleared and post-release chunk blends with from_grasp=True.
+    runner.replan_after_grasp("right", "grasp_opened")
+    assert runner.arm_state("right").runtime.queue.qsize() == 0
+    runner.request_if_needed(
+        lambda: ({"observation.state": np.zeros(20, dtype=np.float32)},
+                 runner.arm_state("right")._grasp_observation_after, {}),
+        active_sides=("right",),
+    )
+    assert len(runner.executor.calls) == 2
+
+    remote.right_grasp = 0.50
+    clock.sleep(0.04)
+    runner.request_if_needed(sample, active_sides=("right",))
+    assert len(runner.executor.calls) == 3
+    np.testing.assert_array_equal(runner.request.observation.features["observation.arm_active"], [1., 0.])
+    runner.executor.receive()
+    runner.request_if_needed(lambda: None, active_sides=("right",))
+    resumed = runner.pop_action("right")
+    assert resumed.action[9] == pytest.approx(0.50)
+    assert resumed.blend_steps == 1 and resumed.blend_weight == 0.0 and resumed.old_action is None
     runner.close("test")
 
 
@@ -776,6 +865,80 @@ def test_grasp_close_holds_until_replan(config, monkeypatch, caplog, hold_right_
     else:
         assert ended["reason"] == "feedback_stable"
         assert ended["measured_grasp"] == 1.0
+        assert GRASP_STABLE_S <= ended["elapsed_s"] < GRASP_HOLD_TIMEOUT_S
+        assert "GRASP_HOLD_TIMEOUT" not in caplog.text
+
+
+@pytest.mark.parametrize("stick_closed", [False, True], ids=["stable", "timeout"])
+def test_grasp_open_holds_until_replan(config, monkeypatch, caplog, stick_closed):
+    clock = _Clock()
+    monkeypatch.setattr(main, "time", clock)
+    episode = EpisodeConfig.load({**config["episode"], "bimanual_start_delay_s": 0.}, "execute", JOINTS)
+    arms = _controllers(config, debounce_steps=2)
+    right = arms["right"]
+    right.last_grasp = 1.0
+    right.safety.gripper_closed = True
+    right.safety.candidate = True
+    right_joint = MOTOR_COMMAND_INDEX[JOINTS["right"][0]]
+    gripper = GRIPPER_COMMAND_INDEX["right"]
+    bridge = _Bridge(clock, arms, sag_slots=[right_joint])
+    bridge.command[gripper] = 0.0
+    if stick_closed:
+        get_state = bridge.get_state
+
+        def stuck_get_state(max_age, *, require_motor_timestamps):
+            state = get_state(max_age, require_motor_timestamps=require_motor_timestamps)
+            if right.grasp_hold is not None:
+                state["feedback"]["feetech"][GRIPPER_FEEDBACK_INDEX["right"]] = 0.0
+            return state
+
+        monkeypatch.setattr(bridge, "get_state", stuck_get_state)
+    runner = _EpisodeRunner(clock, close_right=False, steps_to_drain={"right": 3, "left": 40})
+    camera = SimpleNamespace(left_rectification_rotation=np.eye(3))
+    solve = right.spec.ik.solve_tcp
+    seeds = []
+
+    def solve_tcp(target, hand, joints, max_joint_delta, *, previous):
+        seeds.append(previous)
+        solution = solve(target, hand, joints, max_joint_delta, previous=previous)
+        solution.rotation_error_rad = 0.6
+        return solution
+
+    monkeypatch.setattr(right.spec.ik, "solve_tcp", solve_tcp)
+
+    assert main._play_episode(runner, config, camera, bridge, arms, episode) == "model_done"
+
+    assert runner.drain_cancellations == []
+    (replanned_at, side, reason, steps_before_replan), = runner.replans
+    assert (side, reason, steps_before_replan) == ("right", "grasp_opened", 2)
+    assert right.grasp_hold is None and runner.steps["right"] == 3
+    assert seeds[1] is not None and seeds[2] is None
+    first, opening = bridge.commands[:2]
+    assert first[2][gripper] == 0.0
+    assert opening[0] - first[0] == pytest.approx(1 / 30)
+    assert opening[2][gripper] == pytest.approx(right.spec.gripper_open_angle)
+    assert opening[2][right_joint] == pytest.approx(0.03)
+    paused_ticks = [stamp for stamp, _, paused in runner.requests if "right" in paused]
+    assert paused_ticks and min(paused_ticks) > opening[0] and max(paused_ticks) < replanned_at
+    left_joint = MOTOR_COMMAND_INDEX[JOINTS["left"][0]]
+    held = [command for stamp, _, command in bridge.commands if opening[0] <= stamp < replanned_at]
+    assert len({command[left_joint] for command in held}) > 1
+    for command in held:
+        assert command[right_joint] == pytest.approx(0.03)
+        assert command[gripper] == pytest.approx(right.spec.gripper_open_angle)
+    started, ended = [fields for event, fields in runner.events if event in ("grasp_hold_started", "grasp_hold_ended")]
+    assert started["target_grasp"] == 0.0 and started["measured_grasp"] == 1.0
+    assert ended["target_grasp"] == 0.0
+    assert ended["T_base_from_hand"][0][3] == pytest.approx(0.02)
+    if stick_closed:
+        assert ended["reason"] == "feedback_timeout"
+        assert ended["measured_grasp"] == 1.0
+        assert ended["elapsed_s"] >= GRASP_HOLD_TIMEOUT_S
+        assert "GRASP_HOLD_TIMEOUT side=right" in caplog.text
+        assert "target_grasp=0.0" in caplog.text
+    else:
+        assert ended["reason"] == "feedback_stable"
+        assert ended["measured_grasp"] == 0.0
         assert GRASP_STABLE_S <= ended["elapsed_s"] < GRASP_HOLD_TIMEOUT_S
         assert "GRASP_HOLD_TIMEOUT" not in caplog.text
 

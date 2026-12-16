@@ -152,7 +152,7 @@ class _ArmController:
 
     def command_targets(self):
         if self.grasp_hold is not None:
-            return self.grasp_hold.joints, 1.0
+            return self.grasp_hold.joints, self.grasp_hold.hold.target_grasp
         if self.phase == "wrap_open":
             return self.wrap_hold_joints, 0.0
         if self.phase in ("waiting_start", "wrap_home", "done"):
@@ -212,22 +212,27 @@ def _grasp_trace(runner, arm, event, **fields):
 
 def _advance_grasp_hold(runner, arm, pose, gripper_at, max_state_age, now):
     hold = arm.grasp_hold.hold
+    target_grasp = hold.target_grasp
+    replan_reason = "grasp_closed" if target_grasp >= 0.5 else "grasp_opened"
     measured_grasp = pose["measured_grasp"]
     elapsed = now - hold.acknowledged_at
     if gripper_at is not None and hold.stable(measured_grasp, gripper_at, max_state_age):
         reason = "feedback_stable"
     elif elapsed >= GRASP_HOLD_TIMEOUT_S:
         reason = "feedback_timeout"
-        LOG.warning("GRASP_HOLD_TIMEOUT side=%s elapsed_s=%.3f measured_grasp=%.3f", arm.side, elapsed, measured_grasp)
+        LOG.warning(
+            "GRASP_HOLD_TIMEOUT side=%s elapsed_s=%.3f measured_grasp=%.3f target_grasp=%.1f",
+            arm.side, elapsed, measured_grasp, target_grasp,
+        )
     else:
         return
 
     measured_tcp = pose["T_base_from_hand"]
-    _grasp_trace(runner, arm, "grasp_hold_ended", reason=reason, measured_grasp=measured_grasp,
+    _grasp_trace(runner, arm, "grasp_hold_ended", reason=reason, target_grasp=target_grasp, measured_grasp=measured_grasp,
                  elapsed_s=elapsed, T_base_from_hand=measured_tcp.tolist())
     arm.grasp_hold = None
     arm.last_tcp, arm.last_tcp_source = measured_tcp, "measured_tcp_after_grasp"
-    runner.replan_after_grasp(arm.side, "grasp_closed")
+    runner.replan_after_grasp(arm.side, replan_reason)
 
 
 def _prepare_arm_action(runner, arm, pose, joints, *, execute):
@@ -254,7 +259,7 @@ def _prepare_arm_action(runner, arm, pose, joints, *, execute):
     grasp = arm.safety.debounce_grasp(raw_grasp)
     if execute and not arm.last_grasp and grasp == 0.0 and raw_grasp >= arm.grasp_close_threshold:
         runner.cancel_drain(arm.side, "grasp_debounce_pending")
-    start_hold = execute and bool(grasp) and not arm.last_grasp
+    start_hold = execute and (bool(grasp) != bool(arm.last_grasp))
     arm.previous_joints = solution.joints
     arm.last_tcp, arm.last_tcp_source = solution.T_base_from_tcp, "last_published_tcp"
     arm.last_grasp = grasp
@@ -382,9 +387,12 @@ def _play_episode(runner, config, camera, bridge, arms, episode, *, command_hold
                 runner.command_acknowledged(side)
                 if action["grasp_hold_started"]:
                     arm = arms[side]
+                    target_grasp = action["target_grasp"]
                     measured_grasp = poses[side]["measured_grasp"]
-                    arm.grasp_hold = _GraspHold(arm.previous_joints, GraspHold(acknowledged_at, measured_grasp))
-                    _grasp_trace(runner, arm, "grasp_hold_started", measured_grasp=measured_grasp,
+                    arm.grasp_hold = _GraspHold(
+                        arm.previous_joints, GraspHold(acknowledged_at, measured_grasp, target_grasp=target_grasp),
+                    )
+                    _grasp_trace(runner, arm, "grasp_hold_started", target_grasp=target_grasp, measured_grasp=measured_grasp,
                                  T_base_from_held_tcp=arm.last_tcp.tolist())
         if all(arm.phase == "done" for arm in arms.values()):
             return "model_done"

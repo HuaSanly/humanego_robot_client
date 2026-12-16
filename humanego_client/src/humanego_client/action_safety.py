@@ -8,14 +8,20 @@ from .transforms import hand_target_in_base, rotation_distance_rad, validate_tra
 GRASP_HOLD_TIMEOUT_S = 1.0
 GRASP_STABLE_S = 0.10
 GRASP_STABLE_SPAN = 0.025
+GRASP_OPEN_COMPLETE_THRESHOLD = 0.15
 
 
 class GraspHold:
-    """Wait for distinct gripper feedback to show movement followed by stability."""
+    """Wait for distinct gripper feedback to reach the target threshold and stabilize."""
 
-    def __init__(self, acknowledged_at: float, initial_grasp: float):
+    def __init__(self, acknowledged_at: float, initial_grasp: float, *, target_grasp: float = 1.0):
+        if type(target_grasp) is bool or target_grasp not in (0.0, 1.0):
+            raise ValueError("target_grasp must be 0.0 or 1.0")
         self.acknowledged_at = acknowledged_at
-        self.required_grasp = min(0.90, initial_grasp + 0.05)
+        self.target_grasp = float(target_grasp)
+        self.required_grasp = (
+            min(0.90, initial_grasp + 0.05) if self.target_grasp == 1.0 else GRASP_OPEN_COMPLETE_THRESHOLD
+        )
         self.last_feedback_at = acknowledged_at
         self.stable_since = None
         self.low = self.high = 0.0
@@ -26,7 +32,8 @@ class GraspHold:
         if feedback_at - self.last_feedback_at > max_gap_s:
             self.stable_since = None
         self.last_feedback_at = feedback_at
-        if grasp < self.required_grasp:
+        outside_threshold = grasp < self.required_grasp if self.target_grasp == 1.0 else grasp > self.required_grasp
+        if outside_threshold:
             self.stable_since = None
             return False
         if self.stable_since is None or max(self.high, grasp) - min(self.low, grasp) > GRASP_STABLE_SPAN:
