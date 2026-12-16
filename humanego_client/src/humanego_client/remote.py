@@ -11,7 +11,7 @@ from lerobot.inference import RemoteInferenceConfig
 from lerobot.remote_inference.client import RemoteClient
 from lerobot.remote_inference.protocol import ErrorCode, MessageType, ProtocolError
 
-from .config import ARM_SIDES, default_semantics
+from .config import ARM_SIDES, default_semantics, server_rtc_config
 
 
 _action_metadata = ContextVar("humanego_action_metadata", default=None)
@@ -47,12 +47,12 @@ class LoggedRemoteClient(RemoteClient):
         super().__init__(ObservationTransport(transport), config, descriptor)
 
     def infer(self, request, *, on_observation_sent=None, on_chunk_received=None, require_done=False,
-              require_done_sides=None, **kwargs):
+              require_done_sides=None, reply_metadata=None, **kwargs):
         callback = self.transport.on_observation_sent
         token = callback.set(on_observation_sent)
         require_by_side = require_done_sides is not None and len(require_done_sides) == 2
         require_done = require_done or require_by_side
-        metadata = {} if require_done or on_chunk_received is not None else None
+        metadata = {} if require_done or on_chunk_received is not None or reply_metadata is not None else None
         metadata_token = _action_metadata.set(metadata)
         try:
             chunk = super().infer(request, **kwargs)
@@ -64,8 +64,22 @@ class LoggedRemoteClient(RemoteClient):
             done_by_side = None
             if isinstance(probabilities, dict) and all(_valid_probability(probabilities.get(side)) for side in ARM_SIDES):
                 done_by_side = {side: float(probabilities[side]) for side in ARM_SIDES}
+            grasp_assisted = bool(metadata.get("grasp_assisted")) if isinstance(metadata.get("grasp_assisted"), bool) else False
+            raw_assisted_by_side = metadata.get("grasp_assisted_by_side")
+            grasp_assisted_by_side = None
+            if isinstance(raw_assisted_by_side, dict) and all(
+                isinstance(raw_assisted_by_side.get(side), bool) for side in ARM_SIDES
+            ):
+                grasp_assisted_by_side = {side: raw_assisted_by_side[side] for side in ARM_SIDES}
+            if reply_metadata is not None:
+                reply_metadata["grasp_assisted"] = grasp_assisted
+                if grasp_assisted_by_side is not None:
+                    reply_metadata["grasp_assisted_by_side"] = grasp_assisted_by_side
             if on_chunk_received is not None:
                 side_metadata = {"done_prob_by_side": done_by_side} if require_by_side else {}
+                side_metadata["grasp_assisted"] = grasp_assisted
+                if grasp_assisted_by_side is not None:
+                    side_metadata["grasp_assisted_by_side"] = grasp_assisted_by_side
                 on_chunk_received(chunk, float(done) if valid_done else None, metadata["received_at"], **side_metadata)
             if not require_done:
                 return chunk
@@ -85,6 +99,8 @@ class LoggedRemoteClient(RemoteClient):
             metadata["received_at"] = time.monotonic()
             metadata["done_prob"] = response.body.get("done_prob")
             metadata["done_prob_by_side"] = response.body.get("done_prob_by_side")
+            metadata["grasp_assisted"] = response.body.get("grasp_assisted")
+            metadata["grasp_assisted_by_side"] = response.body.get("grasp_assisted_by_side")
         return response
 
 
@@ -108,6 +124,11 @@ def _validate_capabilities(caps, arm_mode):
 
 
 def connect_remote(config: dict, task: str):
+    rtc_cfg = server_rtc_config(config)
+    if rtc_cfg["enabled"]:
+        raise NotImplementedError(
+            "server.rtc.enabled=true is reserved for Phase 2 guided RTC and is not yet active"
+        )
     server = {}
     arm_mode = config.get("arm_mode", "single_right")
     automatic_semantics = default_semantics(arm_mode)

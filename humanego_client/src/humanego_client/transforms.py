@@ -84,17 +84,31 @@ def rotation_distance_rad(first: np.ndarray, second: np.ndarray) -> float:
     return float(np.arccos(np.clip((np.trace(relative) - 1.0) / 2.0, -1.0, 1.0)))
 
 
-def blend_tcp_targets(previous: np.ndarray, incoming: np.ndarray, weight: float) -> np.ndarray:
-    """Blend position and follow the shortest spherical rotation in the base frame."""
-    if weight == 0.0:
-        return previous
-    if weight == 1.0:
-        return incoming
+def average_tcp_targets(
+    poses: list[np.ndarray] | tuple[np.ndarray, ...],
+    weights: list[float] | tuple[float, ...],
+) -> np.ndarray:
+    """Weighted SE(3) average in base frame: linear position mean + Markley quaternion average."""
+    if not poses or len(poses) != len(weights):
+        raise ValueError("poses and weights must be nonempty with matching lengths")
+    w = np.asarray(weights, dtype=np.float64)
+    if not np.isfinite(w).all() or np.any(w < 0.0) or float(w.sum()) <= 0.0:
+        raise ValueError("weights must be finite, nonnegative, and have positive sum")
+    if len(poses) == 1:
+        return np.asarray(poses[0], dtype=np.float64)
+    w = w / w.sum()
     from scipy.spatial.transform import Rotation
 
-    result = np.eye(4)
-    result[:3, 3] = (1.0 - weight) * previous[:3, 3] + weight * incoming[:3, 3]
-    old_rotation = previous[:3, :3]
-    relative = Rotation.from_matrix(old_rotation.T @ incoming[:3, :3])
-    result[:3, :3] = old_rotation @ Rotation.from_rotvec(weight * relative.as_rotvec()).as_matrix()
+    positions = np.stack([np.asarray(pose[:3, 3], dtype=np.float64) for pose in poses], axis=0)
+    avg_pos = np.sum(positions * w[:, None], axis=0)
+
+    # Markley (2007): principal eigenvector of M = sum_i w_i q_i q_i^T (sign-flip invariant).
+    quats = Rotation.from_matrix([np.asarray(pose[:3, :3], dtype=np.float64) for pose in poses]).as_quat()
+    M = (quats.T * w) @ quats
+    eigenvalues, eigenvectors = np.linalg.eigh(M)
+    avg_quat = eigenvectors[:, int(np.argmax(eigenvalues))]
+
+    result = np.eye(4, dtype=np.float64)
+    result[:3, 3] = avg_pos
+    result[:3, :3] = Rotation.from_quat(avg_quat).as_matrix()
     return result

@@ -30,8 +30,9 @@ from humanego_client.action_safety import (
 )
 from humanego_client.cli import apply_arm_mode, parse_args
 from humanego_client.config import (
-    ARM_SIDES, arm_control_config, configured_sides, default_semantics,
-    hand_transform, head_robot_config, load_calibrations, load_config, resolve_arm_mode,
+    ARM_SIDES, arm_control_config, configured_sides, default_semantics, grasp_pose_gate_config,
+    hand_transform, head_robot_config, load_calibrations, load_config, overlap_control_config,
+    resolve_arm_mode, server_rtc_config,
 )
 from humanego_client.episode import EpisodeConfig
 from humanego_client.ik import (
@@ -40,8 +41,8 @@ from humanego_client.ik import (
     MotorCommandHold, motor_command_from_feedback_multi,
 )
 from humanego_client.observation import ArmObservationSpec, bimanual_observation_state
-from humanego_client.remote import _validate_capabilities
-from humanego_client.transforms import ee_state_in_camera
+from humanego_client.remote import _validate_capabilities, connect_remote
+from humanego_client.transforms import average_tcp_targets, ee_state_in_camera
 from humanego_hand_eye_calib import settings as calib_settings
 from humanego_hand_eye_calib.settings import TRANSFORM_KEY, parse_hand_eye_for_arm
 
@@ -191,6 +192,7 @@ def test_rejects_removed_robot_offset(config, tmp_path, side):
 
 
 @pytest.mark.parametrize("key", [
+    "chunk_blend_steps",
     "grasp_settle_position_tolerance_m", "grasp_settle_timeout_s", "grasp_leveling_enabled",
     "grasp_rotation_tolerance_deg", "grasp_level_rotation_tolerance_deg", "gripper_close_delay_s",
 ])
@@ -473,8 +475,7 @@ def test_chunk_slicing_and_grasp_replan_are_independent(config, monkeypatch):
     monkeypatch.setattr(runtime, "time", clock)
     monkeypatch.setattr(runtime, "ThreadPoolExecutor", _ManualExecutor)
     episode = EpisodeConfig.load(config["episode"], "execute", JOINTS)
-    runner = runtime.RemoteChunkRunner(_Remote(), config["server"], "pick_cube", "execute", episode=episode,
-                                       chunk_blend_steps=1)
+    runner = runtime.RemoteChunkRunner(_Remote(), config["server"], "pick_cube", "execute", episode=episode)
 
     def sample():
         return {"observation.state": np.zeros(20, dtype=np.float32)}, clock.now - 0.005, {}
@@ -529,7 +530,7 @@ def test_chunk_slicing_and_grasp_replan_are_independent(config, monkeypatch):
     runner.executor.receive()
     runner.request_if_needed(lambda: None, active_sides=("right",))
     resumed = runner.pop_action("right")
-    assert resumed.blend_steps == 1 and resumed.blend_weight == 0.0 and resumed.old_action is None
+    assert resumed.overlap_actions == () and resumed.overlap_weights == ()
     clock.sleep(0.04)
     runner.request_if_needed(sample, active_sides=("right",))
     runner.replan_after_grasp("right", "grasp_closed")
@@ -557,8 +558,7 @@ def test_release_hold_discards_stale_close_chunk_and_blends_post_release(config,
             return ActionChunk(None, torch.cat([right, left], dim=1), provenance, 50), self.done
 
     remote = _ReleaseRemote()
-    runner = runtime.RemoteChunkRunner(remote, config["server"], "pick_cube", "execute", episode=episode,
-                                       chunk_blend_steps=1)
+    runner = runtime.RemoteChunkRunner(remote, config["server"], "pick_cube", "execute", episode=episode)
 
     def sample():
         return {"observation.state": np.zeros(20, dtype=np.float32)}, clock.now - 0.005, {}
@@ -599,7 +599,7 @@ def test_release_hold_discards_stale_close_chunk_and_blends_post_release(config,
     runner.request_if_needed(lambda: None, active_sides=("right",))
     resumed = runner.pop_action("right")
     assert resumed.action[9] == pytest.approx(0.50)
-    assert resumed.blend_steps == 1 and resumed.blend_weight == 0.0 and resumed.old_action is None
+    assert resumed.overlap_actions == () and resumed.overlap_weights == ()
     runner.close("test")
 
 
@@ -629,7 +629,10 @@ def test_reply_done_metadata(monkeypatch):
     from humanego_client.remote import LoggedRemoteClient, RemoteClient
     from lerobot.remote_inference.protocol import MessageType
 
-    body = {"done_prob": 0.25, "done_prob_by_side": {"right": 0.25, "left": 0.9}}
+    body = {
+        "done_prob": 0.25, "done_prob_by_side": {"right": 0.25, "left": 0.9},
+        "grasp_assisted": True, "grasp_assisted_by_side": {"right": True, "left": False},
+    }
     reply = SimpleNamespace(message_type=MessageType.ACTION, body=body)
     chunk = object()
 
@@ -641,7 +644,9 @@ def test_reply_done_metadata(monkeypatch):
     monkeypatch.setattr(RemoteClient, "_exchange", lambda self: reply)
     client = LoggedRemoteClient.__new__(LoggedRemoteClient)
     client.transport = SimpleNamespace(on_observation_sent=ContextVar("sent", default=None))
-    assert client.infer(None, require_done=True) == (chunk, 0.25)
+    meta = {}
+    assert client.infer(None, require_done=True, reply_metadata=meta) == (chunk, 0.25)
+    assert meta == {"grasp_assisted": True, "grasp_assisted_by_side": {"right": True, "left": False}}
     assert client.infer(None, require_done_sides=ARM_SIDES) == (chunk, {"right": 0.25, "left": 0.9})
     for invalid in ({"right": 0.5}, {"right": -1., "left": 0.5}, {"right": 0., "left": float("nan")}):
         body["done_prob_by_side"] = invalid
@@ -749,12 +754,17 @@ class _Bridge:
         self.commands.append((self.clock.now, {side: arm.phase for side, arm in self.arms.items()}, command.copy()))
 
 
-def _controllers(config, *, debounce_steps=3):
+def _controllers(config, *, debounce_steps=3, grasp_pose_gate_tolerance_m=None, grasp_pose_gate_timeout_s=None):
+    overrides = {"grasp_debounce_steps": debounce_steps}
+    if grasp_pose_gate_tolerance_m is not None:
+        overrides["grasp_pose_gate_tolerance_m"] = grasp_pose_gate_tolerance_m
+    if grasp_pose_gate_timeout_s is not None:
+        overrides["grasp_pose_gate_timeout_s"] = grasp_pose_gate_timeout_s
     return {
         side: main._ArmController(
             side, ArmObservationSpec(_IK(side), np.eye(4), SimpleNamespace(forward=lambda joints: np.eye(4)),
                                     np.eye(4), angle),
-            {**config["control"], "grasp_debounce_steps": debounce_steps},
+            {**config["control"], **overrides},
             home_joints=dict.fromkeys(JOINTS[side], 0.),
         )
         for side, angle in (("right", 0.8), ("left", 1.2))
@@ -807,7 +817,7 @@ def test_grasp_close_holds_until_replan(config, monkeypatch, caplog, hold_right_
     clock = _Clock()
     monkeypatch.setattr(main, "time", clock)
     episode = EpisodeConfig.load({**config["episode"], "bimanual_start_delay_s": 0.}, "execute", JOINTS)
-    arms = _controllers(config, debounce_steps=2)
+    arms = _controllers(config, debounce_steps=2, grasp_pose_gate_tolerance_m=0.0)
     right = arms["right"]
     right_joint = MOTOR_COMMAND_INDEX[JOINTS["right"][0]]
     gripper = GRIPPER_COMMAND_INDEX["right"]
@@ -874,7 +884,7 @@ def test_grasp_open_holds_until_replan(config, monkeypatch, caplog, stick_closed
     clock = _Clock()
     monkeypatch.setattr(main, "time", clock)
     episode = EpisodeConfig.load({**config["episode"], "bimanual_start_delay_s": 0.}, "execute", JOINTS)
-    arms = _controllers(config, debounce_steps=2)
+    arms = _controllers(config, debounce_steps=2, grasp_pose_gate_tolerance_m=0.0)
     right = arms["right"]
     right.last_grasp = 1.0
     right.safety.gripper_closed = True
@@ -1340,3 +1350,190 @@ def test_calibration_head_initialization(config, monkeypatch, capsys, skip, fail
         bridge.close.assert_called_once_with()
         if not failure:
             assert "already settled" in capsys.readouterr().out
+
+
+def test_average_tcp_targets_se3_markley():
+    from scipy.spatial.transform import Rotation
+
+    first = _transform(x=0.0, y=0.0, z=0.4)
+    second = _transform(x=0.1, y=0.0, z=0.4)
+    first[:3, :3] = Rotation.from_euler("z", 0.0, degrees=True).as_matrix()
+    second[:3, :3] = Rotation.from_euler("z", 90.0, degrees=True).as_matrix()
+
+    single = average_tcp_targets([first], [1.0])
+    np.testing.assert_allclose(single, first)
+
+    mid = average_tcp_targets([first, second], [0.5, 0.5])
+    np.testing.assert_allclose(mid[:3, 3], [0.05, 0.0, 0.4], atol=1e-9)
+    expected_rot = Rotation.from_euler("z", 45.0, degrees=True).as_matrix()
+    np.testing.assert_allclose(mid[:3, :3], expected_rot, atol=1e-7)
+
+    weighted = average_tcp_targets([first, second], [3.0, 1.0])
+    np.testing.assert_allclose(weighted[:3, 3], [0.025, 0.0, 0.4], atol=1e-9)
+    assert 0.0 < Rotation.from_matrix(weighted[:3, :3]).as_euler("xyz", degrees=True)[2] < 45.0
+
+
+def test_overlap_buffer_ensembles_aligned_chunks_and_flushes_on_grasp_assist(config, monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(runtime, "time", clock)
+    monkeypatch.setattr(runtime, "ThreadPoolExecutor", _ManualExecutor)
+    config["server"]["arm_mode"] = "single_right"
+    config["server"]["refill_seconds"] = 1.65
+
+    class _OverlapRemote(_Remote):
+        def __init__(self):
+            self.call_index = 0
+            self.assisted_flags = [False, False, True]
+
+        def infer(self, request, *, on_observation_sent, reply_metadata=None, **kwargs):
+            on_observation_sent()
+            idx = self.call_index
+            self.call_index += 1
+            actions = torch.zeros((50, 10), dtype=torch.float32)
+            # Encode distinct x positions per chunk + identity rotation6d.
+            actions[:, 0] = 0.1 * (idx + 1)
+            actions[:, 3] = 1.0
+            actions[:, 6] = 1.0
+            actions[:, 9] = 0.8 if self.assisted_flags[idx] else 0.1
+            if reply_metadata is not None:
+                reply_metadata["grasp_assisted"] = self.assisted_flags[idx]
+            provenance = ActionProvenance(
+                request.observation.capture_time, request.observation.task,
+                request.observation.task_version, request.observation.observation_id,
+                request.request_id, request.generation, "session", "server", "artifact",
+            )
+            return ActionChunk(None, actions, provenance, 50), 0.1
+
+    remote = _OverlapRemote()
+    runner = runtime.RemoteChunkRunner(
+        remote, config["server"], "pick_cube", "execute",
+        overlap={"enabled": True, "max_chunks": 3, "decay": 0.75, "flush_on_grasp_assist": True},
+    )
+
+    def sample():
+        return {"observation.state": np.zeros(10, dtype=np.float32)}, clock.now - 0.005, {}
+
+    # Chunk 1 (unassisted, anchor=0)
+    clock.sleep(0.04)
+    runner.request_if_needed(sample)
+    runner.executor.receive()
+    runner.request_if_needed(lambda: None)
+    step0 = runner.pop_action("right")
+    assert step0.cursor == 0 and step0.overlap_actions == () and step0.action[0] == pytest.approx(0.1)
+
+    # Chunk 2 (unassisted, anchor=1) arrives at cursor=1 -> 2 overlapping chunks!
+    clock.sleep(0.04)
+    runner.request_if_needed(sample)
+    runner.executor.receive()
+    runner.request_if_needed(lambda: None)
+    step1 = runner.pop_action("right")
+    assert step1.cursor == 1
+    assert len(step1.overlap_actions) == 2
+    assert step1.overlap_actions[0][0] == pytest.approx(0.2)
+    assert step1.overlap_actions[1][0] == pytest.approx(0.1)
+    expected_w0 = 1.0 / (1.0 + math.exp(-0.75))
+    assert step1.overlap_weights[0] == pytest.approx(expected_w0)
+    assert step1.overlap_weights[1] == pytest.approx(1.0 - expected_w0)
+    assert step1.grasp_assisted is False
+
+    # Chunk 3 (grasp_assisted=True, anchor=2) flushes unassisted history immediately!
+    clock.sleep(0.04)
+    runner.request_if_needed(sample)
+    runner.executor.receive()
+    runner.request_if_needed(lambda: None)
+    step2 = runner.pop_action("right")
+    assert step2.cursor == 2
+    assert step2.grasp_assisted is True
+    assert step2.overlap_actions == ()
+    assert step2.action[0] == pytest.approx(0.3)
+    runner.close("test")
+
+
+@pytest.mark.parametrize("converges", [True, False], ids=["converged", "timeout"])
+def test_grasp_pose_gate_delays_midair_close_until_convergence_or_timeout(config, monkeypatch, converges):
+    clock = _Clock()
+    monkeypatch.setattr(main, "time", clock)
+    config["server"]["arm_mode"] = "single_right"
+    arms = {
+        "right": _controllers(
+            config, debounce_steps=1, grasp_pose_gate_tolerance_m=0.015, grasp_pose_gate_timeout_s=0.10,
+        )["right"],
+    }
+    right = arms["right"]
+    right_joint = MOTOR_COMMAND_INDEX[JOINTS["right"][0]]
+    gripper = GRIPPER_COMMAND_INDEX["right"]
+
+    class _SlowBridge(_Bridge):
+        def get_state(self, max_age, *, require_motor_timestamps):
+            state = super().get_state(max_age, require_motor_timestamps=require_motor_timestamps)
+            # Keep measured arm lagging behind target: either converge on tick 3 or stay stalled 30 mm away.
+            if not converges:
+                state["feedback"]["damiao"][4] = 0.0
+            elif len(self.commands) < 3:
+                state["feedback"]["damiao"][4] = 0.01
+            else:
+                state["feedback"]["damiao"][4] = 0.045
+            return state
+
+    class _StaticGraspRunner(_EpisodeRunner):
+        def pop_action(self, side):
+            self.steps[side] += 1
+            action = ee_state_in_camera(np.eye(4), _transform(x=0.05, z=0.4), 0.9)
+            return runtime.PolicyStep(action, self.clock.now)
+
+    bridge = _SlowBridge(clock, arms)
+    bridge.command[gripper] = right.spec.gripper_open_angle
+    runner = _StaticGraspRunner(clock, steps_to_drain={"right": 8})
+    episode = EpisodeConfig.load(config["episode"], "execute", {"right": JOINTS["right"]})
+    camera = SimpleNamespace(left_rectification_rotation=np.eye(3))
+
+    assert main._play_episode(runner, config, camera, bridge, arms, episode) == "model_done"
+
+    gated_events = [fields for name, fields in runner.events if name == "grasp_pose_gated"]
+    timeout_events = [fields for name, fields in runner.events if name == "grasp_pose_gate_timeout"]
+    assert gated_events
+    # First tick must keep gripper open while moving toward target x=0.05.
+    assert bridge.commands[0][2][gripper] == pytest.approx(right.spec.gripper_open_angle)
+    assert bridge.commands[0][2][right_joint] == pytest.approx(0.05)
+    # Later tick closes once converged or timed out.
+    closed_cmds = [cmd for _, _, cmd in bridge.commands if cmd[gripper] == 0.0]
+    assert closed_cmds
+    if converges:
+        assert not timeout_events
+    else:
+        assert len(timeout_events) == 1
+
+
+def test_overlap_and_rtc_config_validation_and_phase2_guard(config, tmp_path):
+    assert config["server"]["rtc"] == {"enabled": False, "mode": "guided", "execution_horizon": 10}
+    assert overlap_control_config(config["control"]) == {
+        "enabled": True, "max_chunks": 3, "decay": 0.75, "flush_on_grasp_assist": True,
+    }
+    assert grasp_pose_gate_config(config["control"]) == (0.015, 0.50)
+
+    for bad_overlap, msg in (
+        (None, "mapping"),
+        ({"extra": 1}, "Unsupported"),
+        ({"enabled": 1}, "boolean"),
+        ({"max_chunks": 0}, "max_chunks"),
+        ({"decay": -0.1}, "decay"),
+    ):
+        with pytest.raises(ValueError, match=msg):
+            overlap_control_config({"overlap": bad_overlap})
+
+    for bad_rtc, msg in (
+        (None, "mapping"),
+        ({"extra": 1}, "Unsupported"),
+        ({"enabled": 1}, "boolean"),
+        ({"mode": "bad"}, "mode"),
+        ({"execution_horizon": 0}, "execution_horizon"),
+        ({"execution_horizon": 50}, "execution_horizon"),
+    ):
+        with pytest.raises(ValueError, match=msg):
+            server_rtc_config({"rtc": bad_rtc})
+
+    rtc_enabled_server = {**config["server"], "rtc": {"enabled": True, "mode": "guided", "execution_horizon": 10}}
+    with pytest.raises(NotImplementedError, match="Phase 2 guided RTC"):
+        connect_remote(rtc_enabled_server, "pick_cube")
+    with pytest.raises(NotImplementedError, match="Phase 2 guided RTC"):
+        runtime.RemoteChunkRunner(_Remote(), rtc_enabled_server, "pick_cube", "execute")

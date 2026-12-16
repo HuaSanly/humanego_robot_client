@@ -21,9 +21,23 @@ _LEGACY_ROBOT_KEYS = {
     "T_urdf_left_ee_from_hand", "origin_offset_m", "gripper_open_angle_rad",
 }
 _REMOVED_CONTROL_KEYS = {
+    "chunk_blend_steps",
     "grasp_settle_position_tolerance_m", "grasp_settle_timeout_s", "grasp_leveling_enabled",
     "grasp_rotation_tolerance_deg", "grasp_level_rotation_tolerance_deg", "gripper_close_delay_s",
 }
+_OVERLAP_DEFAULTS = {
+    "enabled": True,
+    "max_chunks": 3,
+    "decay": 0.75,
+    "flush_on_grasp_assist": True,
+}
+_RTC_DEFAULTS = {
+    "enabled": False,
+    "mode": "guided",
+    "execution_horizon": 10,
+}
+DEFAULT_GRASP_POSE_GATE_TOLERANCE_M = 0.015
+DEFAULT_GRASP_POSE_GATE_TIMEOUT_S = 0.50
 _HEAD_DEFAULTS = {
     "yaw_deg": 0.0,
     "pitch_deg": 30.0,
@@ -121,6 +135,58 @@ def _merge(defaults, overrides):
     return result
 
 
+def overlap_control_config(control_cfg: dict, prefix: str = "control") -> dict:
+    raw = control_cfg.get("overlap", {})
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{prefix}.overlap must be a mapping")
+    unsupported = raw.keys() - _OVERLAP_DEFAULTS.keys()
+    if unsupported:
+        keys = ", ".join(sorted(map(str, unsupported)))
+        raise ValueError(f"Unsupported {prefix}.overlap keys: {keys}")
+    merged = {**_OVERLAP_DEFAULTS, **raw}
+    for key in ("enabled", "flush_on_grasp_assist"):
+        if type(merged[key]) is not bool:
+            raise ValueError(f"{prefix}.overlap.{key} must be a boolean")
+    max_chunks = merged["max_chunks"]
+    if type(max_chunks) is not int or max_chunks < 1:
+        raise ValueError(f"{prefix}.overlap.max_chunks must be an integer >= 1")
+    decay = merged["decay"]
+    if type(decay) not in (int, float) or not math.isfinite(float(decay)) or float(decay) < 0:
+        raise ValueError(f"{prefix}.overlap.decay must be a finite nonnegative number")
+    merged["decay"] = float(decay)
+    return merged
+
+
+def grasp_pose_gate_config(control_cfg: dict, prefix: str = "control") -> tuple[float, float]:
+    tol = control_cfg.get("grasp_pose_gate_tolerance_m", DEFAULT_GRASP_POSE_GATE_TOLERANCE_M)
+    if type(tol) not in (int, float) or not math.isfinite(float(tol)) or float(tol) < 0:
+        raise ValueError(f"{prefix}.grasp_pose_gate_tolerance_m must be a finite nonnegative number")
+    timeout = control_cfg.get("grasp_pose_gate_timeout_s", DEFAULT_GRASP_POSE_GATE_TIMEOUT_S)
+    if type(timeout) not in (int, float) or not math.isfinite(float(timeout)) or float(timeout) <= 0:
+        raise ValueError(f"{prefix}.grasp_pose_gate_timeout_s must be a finite positive number")
+    return float(tol), float(timeout)
+
+
+def server_rtc_config(server_cfg: dict) -> dict:
+    raw = server_cfg.get("rtc", {})
+    if not isinstance(raw, Mapping):
+        raise ValueError("server.rtc must be a mapping")
+    unsupported = raw.keys() - _RTC_DEFAULTS.keys()
+    if unsupported:
+        keys = ", ".join(sorted(map(str, unsupported)))
+        raise ValueError(f"Unsupported server.rtc keys: {keys}")
+    merged = {**_RTC_DEFAULTS, **raw}
+    if type(merged["enabled"]) is not bool:
+        raise ValueError("server.rtc.enabled must be a boolean")
+    mode = merged["mode"]
+    if not isinstance(mode, str) or mode not in ("guided", "trained"):
+        raise ValueError("server.rtc.mode must be 'guided' or 'trained'")
+    horizon = merged["execution_horizon"]
+    if type(horizon) is not int or not 1 <= horizon < 50:
+        raise ValueError("server.rtc.execution_horizon must be an integer in [1, 50)")
+    return merged
+
+
 def arm_control_config(control_cfg: dict, side: str) -> dict:
     arms = control_cfg.get("arms", {})
     if not isinstance(arms, dict) or not isinstance(arms.get(side, {}), dict):
@@ -131,7 +197,12 @@ def arm_control_config(control_cfg: dict, side: str) -> dict:
         if removed:
             paths = ", ".join(f"{prefix}.{key}" for key in sorted(removed))
             raise ValueError(f"Remove unsupported config keys: {paths}")
-    return _merge({key: value for key, value in control_cfg.items() if key != "arms"}, overrides)
+    merged = _merge({key: value for key, value in control_cfg.items() if key != "arms"}, overrides)
+    if "overlap" in merged:
+        merged["overlap"] = overlap_control_config(merged, prefix=f"control.arms.{side}")
+    if "grasp_pose_gate_tolerance_m" in merged or "grasp_pose_gate_timeout_s" in merged:
+        grasp_pose_gate_config(merged, prefix=f"control.arms.{side}")
+    return merged
 
 
 def load_config(path: str | Path) -> tuple[dict[str, Any], Path]:
@@ -158,8 +229,11 @@ def load_config(path: str | Path) -> tuple[dict[str, Any], Path]:
         if type(angle) not in (int, float) or not np.isfinite(angle) or angle <= 0:
             raise ValueError(f"{prefix}.gripper_open_angle_rad must be finite and positive")
         hand_transform(robot, side)
-        arm_control_config(config["control"], side)
+        arm_ctrl = arm_control_config(config["control"], side)
+        overlap_control_config(arm_ctrl, prefix=f"control.arms.{side}")
+        grasp_pose_gate_config(arm_ctrl, prefix=f"control.arms.{side}")
     resolve_arm_mode(config)
+    config["server"]["rtc"] = server_rtc_config(config["server"])
     if config.get("episode") is not None:
         if not isinstance(config["episode"], dict):
             raise ValueError("episode must be a mapping")

@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from functools import partial
 import logging
+import math
 from threading import Event, Lock
 import time
 import uuid
@@ -11,11 +12,10 @@ import uuid
 import numpy as np
 import torch
 from lerobot.inference import ActionProvenance, ChunkRuntime, ExecutionMode, ObservationSnapshot
-from lerobot.policies import QueueSnapshot
 from lerobot.remote_inference.client import RequestCancelled
 from lerobot.remote_inference.protocol import ErrorCode, ProtocolError
 
-from .config import ARM_SIDES, configured_sides
+from .config import ARM_SIDES, configured_sides, overlap_control_config, server_rtc_config
 from .remote import ACTION_STEPS, CHUNK_MERGE, connect_remote
 
 
@@ -26,19 +26,101 @@ LOG = logging.getLogger("humanego_client.runtime")
 class PolicyStep:
     action: np.ndarray
     captured_at: float
-    blend_step: int = 0
-    blend_steps: int = 0
-    blend_weight: float = 1.0
-    old_action: np.ndarray | None = None
-    old_source: ActionProvenance | None = None
+    cursor: int = 0
+    overlap_actions: tuple[np.ndarray, ...] = ()
+    overlap_weights: tuple[float, ...] = ()
+    overlap_sources: tuple[ActionProvenance, ...] = ()
+    grasp_assisted: bool = False
 
 
-@dataclass
-class _ChunkTransition:
-    steps: int
-    previous: QueueSnapshot | None
-    index: int = 0
-    from_grasp: bool = False
+@dataclass(frozen=True)
+class _OverlapChunk:
+    anchor_cursor: int
+    actions: np.ndarray
+    provenance: ActionProvenance
+    grasp_assisted: bool = False
+
+
+class _OverlapBuffer:
+    """Cursor-aligned ring buffer for SE(3) temporal overlap ensembling."""
+
+    def __init__(self, cfg: dict):
+        self.enabled = bool(cfg["enabled"])
+        self.max_chunks = int(cfg["max_chunks"])
+        self.decay = float(cfg["decay"])
+        self.flush_on_grasp_assist = bool(cfg["flush_on_grasp_assist"])
+        self._chunks: list[_OverlapChunk] = []
+
+    def __len__(self) -> int:
+        return len(self._chunks)
+
+    def clear(self) -> None:
+        self._chunks.clear()
+
+    def record(
+        self,
+        anchor_cursor: int,
+        actions: np.ndarray,
+        provenance: ActionProvenance,
+        *,
+        grasp_assisted: bool = False,
+    ) -> bool:
+        if not self.enabled:
+            self._chunks.clear()
+            return False
+        flushed = False
+        if grasp_assisted and self.flush_on_grasp_assist:
+            kept = [chunk for chunk in self._chunks if chunk.grasp_assisted]
+            flushed = len(kept) < len(self._chunks)
+            self._chunks = kept
+        self._chunks.append(
+            _OverlapChunk(
+                anchor_cursor=int(anchor_cursor),
+                actions=np.asarray(actions, dtype=np.float32).copy(),
+                provenance=provenance,
+                grasp_assisted=bool(grasp_assisted),
+            )
+        )
+        if len(self._chunks) > self.max_chunks:
+            self._chunks = self._chunks[-self.max_chunks :]
+        return flushed
+
+    def candidates(
+        self,
+        cursor: int,
+        latest_provenance: ActionProvenance,
+        *,
+        same_context,
+        now: float,
+        max_age: float,
+    ) -> tuple[tuple[np.ndarray, ...], tuple[float, ...], tuple[ActionProvenance, ...]]:
+        if not self.enabled or not self._chunks:
+            return (), (), ()
+        alive = [
+            chunk
+            for chunk in self._chunks
+            if 0.0 <= now - chunk.provenance.capture_time <= max_age
+            and chunk.anchor_cursor + len(chunk.actions) > cursor
+        ]
+        self._chunks = alive
+        actions = []
+        weights = []
+        sources = []
+        rank = 0
+        for chunk in reversed(alive):
+            if not same_context(chunk.provenance, latest_provenance):
+                continue
+            index = cursor - chunk.anchor_cursor
+            if not 0 <= index < len(chunk.actions):
+                continue
+            actions.append(chunk.actions[index])
+            weights.append(math.exp(-self.decay * rank))
+            sources.append(chunk.provenance)
+            rank += 1
+        if not actions:
+            return (), (), ()
+        total = sum(weights)
+        return tuple(actions), tuple(w / total for w in weights), tuple(sources)
 
 
 class _ObservationChunkRuntime(ChunkRuntime):
@@ -66,15 +148,16 @@ class _ObservationChunkRuntime(ChunkRuntime):
 
 
 class _ArmChunkState:
-    def __init__(self, runner, side, chunk_blend_steps):
+    def __init__(self, runner, side, overlap_cfg):
         self.runner = runner
         self.side = side
         self.trace = runner.trace
         self.config = config = runner.config
-        self.chunk_blend_steps = chunk_blend_steps
+        self.overlap_config = overlap_control_config({"overlap": overlap_cfg}, prefix=f"control.arms.{side}")
+        self._overlap = _OverlapBuffer(self.overlap_config)
+        self._last_grasp_assisted = False
         self.last_action_trace = None
         self._trace_next_chunk_step = 0
-        self._transition = None
         self.runtime_now = time.monotonic()
         self.runtime = _ObservationChunkRuntime(
             mode=ExecutionMode.CHUNK,
@@ -120,7 +203,7 @@ class _ArmChunkState:
                 # A fresh observation may retry from the same motion cursor.
                 self.runtime._last_anchor = None
 
-    def _accept_chunk(self, request, result):
+    def _accept_chunk(self, request, result, *, grasp_assisted=False):
         # Use one timestamp for the age check here and inside ChunkRuntime.
         now = self.runtime_now = time.monotonic()
         age = now - request.observation.capture_time
@@ -130,13 +213,10 @@ class _ArmChunkState:
         pending_matches = self.runtime.pending is request and self.runtime.generation == request.generation
         trimmed = 0
         unusable = False
-        previous = None
         if expired:
             self._discard_request(request)
             accepted = False
         else:
-            if queue_before and self.chunk_blend_steps and self.commands_acknowledged and self._transition is None:
-                previous = self.runtime.queue.snapshot()
             accepted = self.runtime.accept(request, result, task_version=0)
             trimmed = self.runtime.last_accept.get("trimmed_actions", 0)
             unusable = self.runtime.last_accept.get("rejection") == "no usable aligned suffix"
@@ -144,13 +224,19 @@ class _ArmChunkState:
         added = queue_after if accepted else 0
         replaced = queue_before if accepted else 0
         resuming_grasp = accepted and self._awaiting_grasp_chunk
-        steps = 0
+        flushed_unassisted = False
         if accepted:
-            if self.commands_acknowledged and (added > 1 or resuming_grasp):
-                steps = min(self.chunk_blend_steps, added)
-            # An interrupted blend restarts from the last published pose. Its
-            # raw queued actions no longer describe the motion in progress.
-            self._transition = _ChunkTransition(steps, previous, from_grasp=resuming_grasp) if steps else None
+            raw_actions = (
+                result.canonical_actions.detach().cpu().numpy()
+                if isinstance(result.canonical_actions, torch.Tensor)
+                else np.asarray(result.canonical_actions, dtype=np.float32)
+            )
+            anchor_cursor = request.observation.action_cursor
+            if anchor_cursor is not None:
+                flushed_unassisted = self._overlap.record(
+                    anchor_cursor, raw_actions, result.provenance, grasp_assisted=grasp_assisted,
+                )
+            self._last_grasp_assisted = bool(grasp_assisted)
             self._awaiting_grasp_chunk = False
         self.chunks_received += 1
         self.actions_received += received
@@ -180,18 +266,19 @@ class _ArmChunkState:
                 queue_before=queue_before, queue_after=queue_after, received_steps=received,
                 trimmed_steps=trimmed, replaced_steps=replaced, added_steps=added,
                 blended_steps=0 if expired else self.runtime.last_accept.get("blended_steps", 0),
-                tcp_blend_steps=steps,
+                overlap_chunks=len(self._overlap), grasp_assisted=bool(grasp_assisted),
+                overlap_flushed_unassisted=flushed_unassisted,
                 first_chunk_step=trimmed if accepted else None,
                 last_chunk_step=trimmed + added - 1 if accepted else None,
                 observation_age_s=age, elapsed_since_send_s=None if sent_at is None else now - sent_at,
             )
             if resuming_grasp:
                 self._trace_request(request, "grasp_playback_resumed", after_action_index=self.actions_popped,
-                                    queue_steps=queue_after, tcp_blend_steps=steps)
+                                    queue_steps=queue_after, overlap_chunks=len(self._overlap))
         LOG.log(
             logging.INFO if accepted else logging.WARNING if expired or unusable else logging.ERROR,
             "CHUNK_RX side=%s req=%s elapsed=%.0fms obs_age=%.0fms received=%d added=%d rejected=%d "
-            "trimmed=%d replaced=%d queue=%d->%d result=%s",
+            "trimmed=%d replaced=%d queue=%d->%d overlap=%d grasp_assisted=%s flushed=%s result=%s",
             self.side, request.request_id[:8],
             (now - (self.runner.sent_at if self.runner.sent_at is not None else request.submitted_at)) * 1000,
             age * 1000,
@@ -202,6 +289,9 @@ class _ArmChunkState:
             replaced,
             queue_before,
             queue_after,
+            len(self._overlap),
+            bool(grasp_assisted),
+            flushed_unassisted,
             reason,
         )
         if not accepted and not (expired or unusable):
@@ -243,7 +333,8 @@ class _ArmChunkState:
             runtime._last_anchor = None
         discarded = len(snapshot.provenance)
         self.actions_cleared_for_grasp += discarded
-        self._transition = None
+        self._overlap.clear()
+        self._last_grasp_assisted = False
         self._awaiting_grasp_chunk = reason in ("grasp_closed", "grasp_opened")
         self.draining = False
         self.done_probability = None
@@ -254,6 +345,7 @@ class _ArmChunkState:
     def pop_action(self):
         self._discard_expired_actions()
         # Let the existing motor target stand while waiting for fresh actions.
+        action_cursor = self.runtime.queue.snapshot().cursor if self.runtime.queue.qsize() else 0
         item = self.runtime.pop() if self.runtime.queue.qsize() else None
         self._raise_runtime_failure()
         if item is None:
@@ -297,33 +389,24 @@ class _ArmChunkState:
             provenance.request_id,
             self.runtime.queue.qsize(),
         )
-        transition = self._transition
-        if transition is None:
-            return PolicyStep(action, provenance.capture_time)
-
-        index = transition.index
-        transition.index += 1
-        if transition.index >= transition.steps:
-            self._transition = None
-        if transition.steps == 1:
-            weight = 0.0 if transition.from_grasp else 0.5
-        else:
-            progress = index / (transition.steps - 1)
-            weight = progress * progress * (3.0 - 2.0 * progress)
-        old_action = None
-        old_source = None
-        previous = transition.previous
-        if weight < 1.0 and previous is not None and previous.canonical_actions is not None and previous.provenance:
-            old_index = min(index, len(previous.provenance) - 1)
-            candidate_source = previous.provenance[old_index]
-            if (
-                candidate_source is not None
-                and self.runtime._same_context(candidate_source, provenance)
-                and 0 <= self.runtime_now - candidate_source.capture_time <= self.max_observation_age
-            ):
-                old_action = previous.canonical_actions[old_index].detach().cpu().numpy()
-                old_source = candidate_source
-        return PolicyStep(action, provenance.capture_time, index + 1, transition.steps, weight, old_action, old_source)
+        overlap_actions, overlap_weights, overlap_sources = self._overlap.candidates(
+            action_cursor,
+            provenance,
+            same_context=self.runtime._same_context,
+            now=self.runtime_now,
+            max_age=self.max_observation_age,
+        )
+        if len(overlap_actions) <= 1 or overlap_sources[0].request_id != provenance.request_id:
+            overlap_actions = overlap_weights = overlap_sources = ()
+        return PolicyStep(
+            action,
+            provenance.capture_time,
+            cursor=action_cursor,
+            overlap_actions=overlap_actions,
+            overlap_weights=overlap_weights,
+            overlap_sources=overlap_sources,
+            grasp_assisted=self._last_grasp_assisted,
+        )
 
     def command_acknowledged(self):
         self.commands_acknowledged += 1
@@ -432,16 +515,29 @@ class RemoteChunkRunner:
     """One transport exchange feeding independently aligned arm queues."""
 
     def __init__(self, client, config: dict, task: str, control_mode: str, *, episode=None,
-                 trace=None, episode_id=None, chunk_blend_steps: int | dict[str, int] = 0):
+                 trace=None, episode_id=None, overlap: dict | None = None, rtc: dict | None = None):
+        rtc_cfg = server_rtc_config({"rtc": rtc} if rtc is not None else config)
+        if rtc_cfg["enabled"]:
+            raise NotImplementedError(
+                "server.rtc.enabled=true is reserved for Phase 2 guided RTC and is not yet active"
+            )
         self.client = client
         self.config = config
+        self.rtc = rtc_cfg
         self.task = task
         self.trace = trace
         self.episode_id = episode_id
         self.sides = configured_sides(config.get("arm_mode", "single_right"))
+
+        def _arm_overlap(side):
+            if overlap is None:
+                return {}
+            if side in overlap and isinstance(overlap[side], dict):
+                return overlap[side]
+            return overlap
+
         self.arms = {
-            side: _ArmChunkState(self, side, chunk_blend_steps[side] if isinstance(chunk_blend_steps, dict)
-                                 else chunk_blend_steps)
+            side: _ArmChunkState(self, side, _arm_overlap(side))
             for side in self.sides
         }
         self.ack_label = "record_ack" if control_mode == "record_only" else "publish_ack"
@@ -451,6 +547,7 @@ class RemoteChunkRunner:
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="humanego-infer")
         self.future = self.request = None
         self._arm_requests = {}
+        self._reply_metadata = None
         self._request_cancelled = None
         self._reconnecting = None
         self.retry_at = 0.0
@@ -480,7 +577,10 @@ class RemoteChunkRunner:
                          session_id=self.client.session_id, observation_id=request.observation.observation_id,
                          **fields)
 
-    def _trace_chunk_received(self, chunk, done_prob, received_at, *, done_prob_by_side=None):
+    def _trace_chunk_received(
+        self, chunk, done_prob, received_at, *, done_prob_by_side=None,
+        grasp_assisted=False, grasp_assisted_by_side=None,
+    ):
         provenance = chunk.provenance
         actions = chunk.canonical_actions.detach().cpu().numpy()
         finite = np.isfinite(actions)
@@ -488,6 +588,7 @@ class RemoteChunkRunner:
             "chunk_received", at=received_at, session_id=provenance.session_id,
             generation=provenance.generation, request_id=provenance.request_id,
             observation_id=provenance.observation_id, done_prob=done_prob, done_prob_by_side=done_prob_by_side,
+            grasp_assisted=grasp_assisted, grasp_assisted_by_side=grasp_assisted_by_side,
             actions=actions.tolist() if finite.all() else np.where(finite, actions, None).tolist(),
             execution_steps=chunk.execution_steps,
         )
@@ -527,7 +628,8 @@ class RemoteChunkRunner:
         for arm in self.arms.values():
             arm.cancel_drain("session_reopening")
             arm.runtime.invalidate()
-            arm._transition = None
+            arm._overlap.clear()
+            arm._last_grasp_assisted = False
 
         def reconnect():
             self.client.close()
@@ -548,7 +650,8 @@ class RemoteChunkRunner:
 
     def _consume_reply(self, eligible):
         future, request, arm_requests = self.future, self.request, self._arm_requests
-        self.future = self.request = self._request_cancelled = None
+        reply_metadata = self._reply_metadata or {}
+        self.future = self.request = self._request_cancelled = self._reply_metadata = None
         self._arm_requests = {}
         participants = {}
         for side, arm_request in arm_requests.items():
@@ -584,6 +687,8 @@ class RemoteChunkRunner:
         width = 20 if bimanual else 10
         if chunk.canonical_actions.shape != (ACTION_STEPS, width) or chunk.execution_steps != ACTION_STEPS:
             raise ValueError(f"expected a {ACTION_STEPS}x{width} canonical action chunk")
+        assisted_by_side = reply_metadata.get("grasp_assisted_by_side")
+        default_assisted = bool(reply_metadata.get("grasp_assisted", False))
         for side, arm_request in participants.items():
             arm = self.arms[side]
             result = chunk
@@ -591,7 +696,12 @@ class RemoteChunkRunner:
                 start = 10 * ARM_SIDES.index(side)
                 result = replace(chunk, canonical_actions=chunk.canonical_actions[:, start:start + 10],
                                  model_actions=None)
-            if not arm._accept_chunk(arm_request, result):
+            side_assisted = (
+                bool(assisted_by_side.get(side, False))
+                if bimanual and isinstance(assisted_by_side, dict)
+                else default_assisted
+            )
+            if not arm._accept_chunk(arm_request, result, grasp_assisted=side_assisted):
                 self.retrying_timeout |= time.monotonic() - request.observation.capture_time > self.max_observation_age
                 continue
             self.retrying_timeout = False
@@ -676,10 +786,13 @@ class RemoteChunkRunner:
                 observation_cursor=request.observation.action_cursor, queue_cursor=request.continuation.cursor,
                 **frame_context,
             )
+        reply_metadata = {}
+        self._reply_metadata = reply_metadata
         self.future = self.executor.submit(
             self.client.infer, wire, on_observation_sent=partial(self._observation_sent, wire, tuple(arm_requests)),
             on_chunk_received=self._trace_chunk_received if self.trace is not None else None,
             require_done=True, require_done_sides=self.sides if bimanual else None,
+            reply_metadata=reply_metadata,
             cancelled=partial(self._inference_cancelled, wire, cancelled),
         )
 

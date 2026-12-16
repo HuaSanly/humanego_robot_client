@@ -12,8 +12,8 @@ from .action_safety import GRASP_HOLD_TIMEOUT_S, GRASP_STABLE_S, ActionSafety, G
 from .camera import BufferedStereoCamera
 from .cli import apply_arm_mode, apply_control_mode, parse_args
 from .config import (
-    arm_control_config, arm_robot_config, configured_sides, load_calibrations,
-    load_config, load_yaml, resolve_arm_mode,
+    arm_control_config, arm_robot_config, configured_sides, grasp_pose_gate_config, load_calibrations,
+    load_config, load_yaml, overlap_control_config, resolve_arm_mode, server_rtc_config,
 )
 from .episode import EpisodeConfig, initialize_arms, move_arms, wait_for_stable_feedback
 from .head import HeadConfig, initialize_head
@@ -31,7 +31,7 @@ from .remote import CHUNK_MERGE, connect_remote
 from .ros_bridge import FeedbackUnavailable, RosBridgeClient
 from .runtime import RemoteChunkRunner
 from .trace import LOG_FORMAT, RunTrace
-from .transforms import blend_tcp_targets, urdf_ee_target_from_hand
+from .transforms import average_tcp_targets, urdf_ee_target_from_hand
 
 LOG = logging.getLogger("humanego_client")
 DEFAULT_LOG_DIR = Path(__file__).resolve().parents[2] / "runs" / "client_logs"
@@ -83,33 +83,37 @@ def _solve_policy_tcp(runner, arm, target_hand, current_hand, joint_values, prev
     return solution
 
 
-def _transition_target(runner, arm, step, model_target, last_tcp, current_tcp,
-                       *, last_tcp_source="last_published_tcp"):
-    side, safety = arm.side, arm.safety
-    target = model_target
-    source = None
-    old_provenance = None
-    if step.blend_weight < 1.0 and last_tcp is not None:
-        previous = last_tcp
-        source = last_tcp_source
-        if step.old_action is not None:
-            try:
-                previous, _ = safety.prepare_action(step.old_action, current_tcp, latch=False)
-                source = "old_chunk"
-                old_provenance = step.old_source
-            except ValueError:
-                LOG.debug("TCP_BLEND old target unavailable, using last published TCP", exc_info=True)
-        target = blend_tcp_targets(previous, model_target, step.blend_weight)
-    if step.blend_steps and runner.trace is not None:
+def _overlap_target(runner, arm, step, model_target, current_tcp):
+    if len(step.overlap_actions) <= 1:
+        return model_target
+    poses = [model_target]
+    weights = [step.overlap_weights[0]]
+    sources = [step.overlap_sources[0]] if step.overlap_sources else []
+    for index, candidate in enumerate(step.overlap_actions[1:], start=1):
+        try:
+            pose, _ = arm.safety.prepare_action(candidate, current_tcp, latch=False)
+        except ValueError:
+            LOG.debug("OVERLAP candidate skipped by safety check", exc_info=True)
+            continue
+        poses.append(pose)
+        weights.append(step.overlap_weights[index])
+        if index < len(step.overlap_sources):
+            sources.append(step.overlap_sources[index])
+    if len(poses) == 1:
+        return model_target
+    ensembled = average_tcp_targets(poses, weights)
+    if runner.trace is not None:
+        total = sum(weights)
         runner.trace_event(
-            "chunk_transition", side=side, transition_step=step.blend_step, transition_steps=step.blend_steps,
-            incoming_weight=step.blend_weight, previous_source=source,
-            previous_request_id=None if old_provenance is None else old_provenance.request_id,
-            previous_capture_at_s=None if old_provenance is None else old_provenance.capture_time,
-            T_base_from_model_tcp=model_target.tolist(), T_base_from_blended_tcp=target.tolist(),
-            **(runner.arm_state(side).last_action_trace or {}),
+            "chunk_overlap", side=arm.side, cursor=step.cursor,
+            chunk_count=len(poses), grasp_assisted=step.grasp_assisted,
+            weights=[weight / total for weight in weights],
+            request_ids=[src.request_id for src in sources],
+            T_base_from_model_tcp=model_target.tolist(),
+            T_base_from_ensembled_tcp=ensembled.tolist(),
+            **(runner.arm_state(arm.side).last_action_trace or {}),
         )
-    return target
+    return ensembled
 
 
 @dataclass
@@ -129,18 +133,20 @@ class _ArmController:
     wrap_started_at: float | None = None
     previous_joints: dict[str, float] | None = None
     last_tcp: np.ndarray | None = None
-    last_tcp_source: str = "last_published_tcp"
+    reset_ik_seed: bool = False
     last_grasp: float = 0.0
     grasp_hold: _GraspHold | None = None
+    grasp_gate_started_at: float | None = None
     safety: ActionSafety = field(init=False)
 
     def __post_init__(self):
         control = self.control
         self.safety = ActionSafety(control, np.eye(4))
         self.grasp_close_threshold = float(control["grasp_close_threshold"])
-        self.chunk_blend_steps = control.get("chunk_blend_steps", 8)
-        if type(self.chunk_blend_steps) is not int or self.chunk_blend_steps < 0:
-            raise ValueError(f"control.arms.{self.side}.chunk_blend_steps must be a nonnegative integer")
+        self.overlap = overlap_control_config(control, prefix=f"control.arms.{self.side}")
+        self.grasp_pose_gate_tolerance_m, self.grasp_pose_gate_timeout_s = grasp_pose_gate_config(
+            control, prefix=f"control.arms.{self.side}",
+        )
 
     def measured_joints(self, joints):
         return {name: joints[name] for name in self.spec.ik.active_joint_names}
@@ -231,41 +237,93 @@ def _advance_grasp_hold(runner, arm, pose, gripper_at, max_state_age, now):
     _grasp_trace(runner, arm, "grasp_hold_ended", reason=reason, target_grasp=target_grasp, measured_grasp=measured_grasp,
                  elapsed_s=elapsed, T_base_from_hand=measured_tcp.tolist())
     arm.grasp_hold = None
-    arm.last_tcp, arm.last_tcp_source = measured_tcp, "measured_tcp_after_grasp"
+    arm.grasp_gate_started_at = None
+    arm.last_tcp = measured_tcp
+    arm.reset_ik_seed = True
     runner.replan_after_grasp(arm.side, replan_reason)
 
 
-def _prepare_arm_action(runner, arm, pose, joints, *, execute):
+def _prepare_arm_action(runner, arm, pose, joints, *, execute, now):
     step = runner.pop_action(arm.side)
     if step is None:
         return None
     current = pose["T_base_from_hand"]
     try:
-        model, raw_grasp = arm.safety.prepare_action(step.action, current)
-        target = _transition_target(runner, arm, step, model, arm.last_tcp, current,
-                                    last_tcp_source=arm.last_tcp_source)
+        model_target, raw_grasp = arm.safety.prepare_action(step.action, current)
+        if arm.grasp_gate_started_at is not None:
+            target = model_target
+        else:
+            target = _overlap_target(runner, arm, step, model_target, current)
     except ValueError as exc:
         _grasp_trace(runner, arm, "action_rejected", stage="safety", error=type(exc).__name__)
         raise
-    solution = _solve_policy_tcp(
-        runner, arm, target, current, joints,
-        None if arm.last_tcp_source == "measured_tcp_after_grasp" else arm.previous_joints,
-    )
+    ik_seed = None if arm.reset_ik_seed else arm.previous_joints
+    solution = _solve_policy_tcp(runner, arm, target, current, joints, ik_seed)
     if solution is None:
         if not arm.last_grasp:
             arm.safety.reset_grasp_debounce()
+        arm.grasp_gate_started_at = None
         return None
 
     grasp = arm.safety.debounce_grasp(raw_grasp)
     if execute and not arm.last_grasp and grasp == 0.0 and raw_grasp >= arm.grasp_close_threshold:
         runner.cancel_drain(arm.side, "grasp_debounce_pending")
+
+    pose_gated = False
+    if execute and not arm.last_grasp and grasp == 1.0 and arm.grasp_pose_gate_tolerance_m > 0.0:
+        gate_err = float(np.linalg.norm(current[:3, 3] - model_target[:3, 3]))
+        if gate_err > arm.grasp_pose_gate_tolerance_m:
+            if arm.grasp_gate_started_at is None:
+                arm.grasp_gate_started_at = now
+            gate_elapsed = now - arm.grasp_gate_started_at
+            if gate_elapsed < arm.grasp_pose_gate_timeout_s:
+                pose_gated = True
+                arm.safety.defer_grasp_close()
+                grasp = 0.0
+                runner.cancel_drain(arm.side, "grasp_pose_gate_pending")
+                if target is not model_target:
+                    direct = _solve_policy_tcp(runner, arm, model_target, current, joints, ik_seed)
+                    if direct is not None:
+                        solution = direct
+                        target = model_target
+                _grasp_trace(
+                    runner, arm, "grasp_pose_gated",
+                    position_error_m=gate_err,
+                    tolerance_m=arm.grasp_pose_gate_tolerance_m,
+                    elapsed_s=gate_elapsed,
+                    timeout_s=arm.grasp_pose_gate_timeout_s,
+                )
+            else:
+                LOG.warning(
+                    "GRASP_POSE_GATE_TIMEOUT side=%s elapsed_s=%.3f position_error_mm=%.1f tolerance_mm=%.1f",
+                    arm.side, gate_elapsed, gate_err * 1000, arm.grasp_pose_gate_tolerance_m * 1000,
+                )
+                _grasp_trace(
+                    runner, arm, "grasp_pose_gate_timeout",
+                    position_error_m=gate_err,
+                    tolerance_m=arm.grasp_pose_gate_tolerance_m,
+                    elapsed_s=gate_elapsed,
+                )
+                arm.grasp_gate_started_at = None
+        else:
+            arm.grasp_gate_started_at = None
+    elif grasp == 0.0 and raw_grasp < arm.grasp_close_threshold:
+        arm.grasp_gate_started_at = None
+
     start_hold = execute and (bool(grasp) != bool(arm.last_grasp))
+    if start_hold and grasp == 1.0 and target is not model_target:
+        direct = _solve_policy_tcp(runner, arm, model_target, current, joints, ik_seed)
+        if direct is not None:
+            solution = direct
+            target = model_target
     arm.previous_joints = solution.joints
-    arm.last_tcp, arm.last_tcp_source = solution.T_base_from_tcp, "last_published_tcp"
+    arm.last_tcp = solution.T_base_from_tcp
+    arm.reset_ik_seed = False
     arm.last_grasp = grasp
     return {
         "T_base_from_target_hand": target.tolist(), "target_grasp": grasp,
-        "grasp_hold_started": start_hold, "ik_rotation_error_rad": solution.rotation_error_rad,
+        "grasp_hold_started": start_hold, "grasp_pose_gated": pose_gated,
+        "ik_rotation_error_rad": solution.rotation_error_rad,
     }
 
 
@@ -367,7 +425,7 @@ def _play_episode(runner, config, camera, bridge, arms, episode, *, command_hold
         for side in active:
             if side in paused or runner.timed_out():
                 continue
-            action = _prepare_arm_action(runner, arms[side], poses[side], joints, execute=execute)
+            action = _prepare_arm_action(runner, arms[side], poses[side], joints, execute=execute, now=now)
             if action is not None:
                 actions[side] = action
         if runner.timed_out():
@@ -443,6 +501,7 @@ def _run(config, *, trace=None):
             "run_config", task=server["task"], mode=mode, arm_mode=arm_mode, arm_order=sides,
             action_hz=float(control["action_hz"]), action_interval_s=float(server["action_interval_s"]),
             chunk_merge=CHUNK_MERGE, refill_s=float(server["refill_seconds"]),
+            rtc=server_rtc_config(server),
             max_observation_age_s=float(server["max_observation_age_s"]),
             action_timeout_s=float(server["action_timeout_s"]), base_frame=robot["base_frame"],
             head={"yaw_deg": head_config.yaw_deg, "pitch_deg": head_config.pitch_deg},
@@ -503,7 +562,8 @@ def _run(config, *, trace=None):
                 bridge.trace_context = {"episode_id": round_index, "phase": "policy"}
             runner = RemoteChunkRunner(
                 remote, server, server["task"], mode, episode=episode, trace=trace, episode_id=round_index,
-                chunk_blend_steps={side: arm.chunk_blend_steps for side, arm in controllers.items()},
+                overlap={side: arm.overlap for side, arm in controllers.items()},
+                rtc=server_rtc_config(server),
             )
             stop_reason = _play_episode(runner, config, camera, bridge, controllers, episode, command_hold=command_hold)
             runner.close(stop_reason)

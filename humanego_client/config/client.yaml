@@ -11,7 +11,7 @@ server:
   semantics: null  # Derive from arm_mode unless pinned.
   endpoint: tcp/192.168.5.16:7447
   action_interval_s: 0.0333333333
-  refill_seconds: 1.65
+  refill_seconds: 0.85
   max_observation_age_s: 1.67
   action_timeout_s: 10.0
   startup_timeout_s: 30.0
@@ -20,6 +20,10 @@ server:
   encoding: jpeg
   jpeg_quality: 85
   task: pick_cube
+  rtc:
+    enabled: false
+    mode: guided  # guided | trained (Phase 2 A/B switch; reserved)
+    execution_horizon: 10
 
 ipc:
   endpoint: tcp://127.0.0.1:5557
@@ -66,7 +70,11 @@ robot:
 
 control:
   mode: execute  #record_only
-  chunk_blend_steps: 8  # TCP transition steps at a chunk switch. Set 0 to disable.
+  overlap:
+    enabled: true
+    max_chunks: 3
+    decay: 0.75  # Freshness-dominant exponential decay: w_m = exp(-decay * m)
+    flush_on_grasp_assist: true
   action_horizon: 50
   action_hz: 30.0
   max_position_step_m: 0.10
@@ -77,6 +85,8 @@ control:
   grasp_close_threshold: 0.65
   grasp_open_threshold: 0.45
   grasp_debounce_steps: 3
+  grasp_pose_gate_tolerance_m: 0.015  # Hold gripper open until TCP is within 15 mm of model target (0 disables)
+  grasp_pose_gate_timeout_s: 0.50
   arms:
     right: {}
     left: {}

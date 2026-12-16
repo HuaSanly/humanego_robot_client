@@ -81,6 +81,13 @@ class ActionSafety:
         self.candidate = False
         self.candidate_count = 0
 
+    def defer_grasp_close(self):
+        """Revert a just-latched close while pose-gated so the next closing tick triggers immediately."""
+        self.gripper_closed = False
+        debounce_steps = max(1, int(self.config["grasp_debounce_steps"]))
+        self.candidate = True
+        self.candidate_count = max(0, debounce_steps - 1)
+
     def debounce_grasp(self, grasp: float) -> float:
         close_th = float(self.config["grasp_close_threshold"])
         open_th = float(self.config["grasp_open_threshold"])
