@@ -15,6 +15,7 @@ from .config import ARM_SIDES, default_semantics, server_rtc_config
 
 
 _action_metadata = ContextVar("humanego_action_metadata", default=None)
+_request_metadata = ContextVar("humanego_request_metadata", default=None)
 LOG = logging.getLogger("humanego_client.remote")
 CHUNK_MERGE = "aligned"
 ACTION_STEPS = 50
@@ -47,13 +48,14 @@ class LoggedRemoteClient(RemoteClient):
         super().__init__(ObservationTransport(transport), config, descriptor)
 
     def infer(self, request, *, on_observation_sent=None, on_chunk_received=None, require_done=False,
-              require_done_sides=None, reply_metadata=None, **kwargs):
+              require_done_sides=None, reply_metadata=None, request_metadata=None, **kwargs):
         callback = self.transport.on_observation_sent
         token = callback.set(on_observation_sent)
         require_by_side = require_done_sides is not None and len(require_done_sides) == 2
         require_done = require_done or require_by_side
         metadata = {} if require_done or on_chunk_received is not None or reply_metadata is not None else None
         metadata_token = _action_metadata.set(metadata)
+        request_token = _request_metadata.set(request_metadata)
         try:
             chunk = super().infer(request, **kwargs)
             if metadata is None:
@@ -89,10 +91,16 @@ class LoggedRemoteClient(RemoteClient):
                 raise ProtocolError(ErrorCode.MALFORMED, "ACTION reply requires done_prob_by_side for right and left in [0, 1]")
             return chunk, done_by_side if require_by_side else float(done)
         finally:
+            _request_metadata.reset(request_token)
             _action_metadata.reset(metadata_token)
             callback.reset(token)
 
     def _exchange(self, *args, **kwargs):
+        request = args[0] if args else kwargs.get("request")
+        if (getattr(request, "message_type", None) is MessageType.OBSERVATION
+                and isinstance(getattr(request, "body", None), dict)
+                and (metadata := _request_metadata.get())):
+            request.body.update(metadata)
         response = super()._exchange(*args, **kwargs)
         metadata = _action_metadata.get()
         if metadata is not None and response.message_type is MessageType.ACTION:
@@ -125,10 +133,9 @@ def _validate_capabilities(caps, arm_mode):
 
 def connect_remote(config: dict, task: str):
     rtc_cfg = server_rtc_config(config)
-    if rtc_cfg["enabled"]:
-        raise NotImplementedError(
-            "server.rtc.enabled=true is reserved for Phase 2 guided RTC and is not yet active"
-        )
+    if rtc_cfg["enabled"] and rtc_cfg["mode"] == "trained":
+        raise NotImplementedError("server.rtc.mode='trained' is reserved and not yet active")
+    admit_mode = "rtc_guided" if rtc_cfg["enabled"] else "chunk"
     server = {}
     arm_mode = config.get("arm_mode", "single_right")
     automatic_semantics = default_semantics(arm_mode)
@@ -151,7 +158,8 @@ def connect_remote(config: dict, task: str):
         endpoint=network,
         deployment=deployment,
         semantics=semantics,
-        chunk_merge=CHUNK_MERGE,
+        # LeRobot only negotiates aligned merge for plain chunks. RTC alignment is local.
+        chunk_merge="append" if rtc_cfg["enabled"] else CHUNK_MERGE,
         max_observation_age_s=float(config["max_observation_age_s"]),
         handshake_timeout_s=float(config["handshake_timeout_s"]),
         action_timeout_s=float(config["action_timeout_s"]),
@@ -164,8 +172,13 @@ def connect_remote(config: dict, task: str):
     try:
         caps = client.capabilities
         _validate_capabilities(caps, arm_mode)
+        modes = getattr(caps, "modes", None)
+        if modes is not None and not any(
+            str(mode) == admit_mode or getattr(mode, "value", None) == admit_mode for mode in modes
+        ):
+            raise ProtocolError(ErrorCode.INCOMPATIBLE, f"server does not support execution mode {admit_mode!r}")
         client.admit(features=caps.features, action_feature=caps.action_feature,
-                     semantics=remote_cfg.semantics, action_interval=float(config["action_interval_s"]), mode="chunk")
+                     semantics=remote_cfg.semantics, action_interval=float(config["action_interval_s"]), mode=admit_mode)
     except Exception:
         try:
             client.close()

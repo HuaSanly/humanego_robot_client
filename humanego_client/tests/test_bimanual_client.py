@@ -1,4 +1,5 @@
 from concurrent.futures import Future
+from contextvars import ContextVar
 from copy import deepcopy
 from importlib.util import module_from_spec, spec_from_file_location
 import math
@@ -12,8 +13,8 @@ import numpy as np
 import pytest
 import torch
 import yaml
-from lerobot.inference import ActionChunk, ActionProvenance
-from lerobot.remote_inference.protocol import ProtocolError
+from lerobot.inference import ActionChunk, ActionProvenance, ExecutionMode
+from lerobot.remote_inference.protocol import ErrorCode, MessageType, ProtocolError
 
 
 CLIENT = Path(__file__).resolve().parents[1]
@@ -41,7 +42,9 @@ from humanego_client.ik import (
     MotorCommandHold, motor_command_from_feedback_multi,
 )
 from humanego_client.observation import ArmObservationSpec, bimanual_observation_state
-from humanego_client.remote import _validate_capabilities, connect_remote
+from humanego_client.remote import (
+    LoggedRemoteClient, RemoteClient, _request_metadata, _validate_capabilities, connect_remote,
+)
 from humanego_client.transforms import average_tcp_targets, ee_state_in_camera
 from humanego_hand_eye_calib import settings as calib_settings
 from humanego_hand_eye_calib.settings import TRANSFORM_KEY, parse_hand_eye_for_arm
@@ -254,6 +257,40 @@ def test_remote_contract(mode, label, width):
     action.shape = (width + 1,)
     with pytest.raises(ProtocolError, match="requires action"):
         _validate_capabilities(caps, mode)
+
+
+@pytest.mark.parametrize("guided_mode", [ExecutionMode.RTC_GUIDED, "rtc_guided"])
+def test_connect_remote_admits_rtc_guided_and_checks_server_modes(config, monkeypatch, guided_mode):
+    server = config["server"]
+    server["rtc"]["enabled"] = True
+    caps = SimpleNamespace(
+        features=[SimpleNamespace(name="observation.state", shape=(20,), dtype="float32"),
+                  SimpleNamespace(name="observation.arm_active", shape=(2,), dtype="float32")],
+        action_feature=SimpleNamespace(name="action", shape=(20,), dtype="float32"),
+        execution_steps=50, modes=(ExecutionMode.CHUNK, guided_mode),
+    )
+    client = SimpleNamespace(capabilities=caps, admit=Mock(), close=Mock())
+    monkeypatch.setattr(LoggedRemoteClient, "connect", Mock(return_value=client))
+    connected, remote_cfg = connect_remote(server, "pick_cube")
+    assert connected is client
+    assert remote_cfg.chunk_merge == "append"
+    client.admit.assert_called_once_with(
+        features=caps.features, action_feature=caps.action_feature, semantics=default_semantics("bimanual"),
+        action_interval=server["action_interval_s"], mode="rtc_guided",
+    )
+
+    client.admit.reset_mock()
+    caps.modes = (ExecutionMode.CHUNK,)
+    with pytest.raises(ProtocolError, match="rtc_guided") as exc:
+        connect_remote(server, "pick_cube")
+    assert exc.value.code is ErrorCode.INCOMPATIBLE
+    client.admit.assert_not_called()
+    client.close.assert_called_once()
+
+    server["rtc"]["enabled"] = False
+    _, remote_cfg = connect_remote(server, "pick_cube")
+    assert remote_cfg.chunk_merge == "aligned"
+    assert client.admit.call_args.kwargs["mode"] == "chunk"
 
 
 def _eye_entry(frame, x):
@@ -487,6 +524,7 @@ def test_chunk_slicing_and_grasp_replan_are_independent(config, monkeypatch):
     np.testing.assert_array_equal(mask, [1., 1.])
     assert mask.dtype == np.float32
     assert runner.request.continuation.canonical_actions is None
+    assert "request_metadata" not in runner.executor.calls[-1][3]
     runner.executor.receive()
     runner.request_if_needed(lambda: None)
     np.testing.assert_allclose(runner.pop_action("right").action, 0.2)
@@ -499,6 +537,8 @@ def test_chunk_slicing_and_grasp_replan_are_independent(config, monkeypatch):
     runner.request_if_needed(sample)
     assert len(runner.executor.calls) == 2
     assert runner._arm_requests["right"].observation.action_cursor == 1
+    assert runner.request.continuation.canonical_actions is None
+    assert "request_metadata" not in runner.executor.calls[-1][3]
     left_pending = runner.arm_state("left").runtime.pending
     runner.replan_after_grasp("right", "grasp_closed")
     assert not runner.executor.calls[-1][3]["cancelled"]()
@@ -625,10 +665,6 @@ def test_right_done_probability_does_not_drain_left(config, monkeypatch):
 
 
 def test_reply_done_metadata(monkeypatch):
-    from contextvars import ContextVar
-    from humanego_client.remote import LoggedRemoteClient, RemoteClient
-    from lerobot.remote_inference.protocol import MessageType
-
     body = {
         "done_prob": 0.25, "done_prob_by_side": {"right": 0.25, "left": 0.9},
         "grasp_assisted": True, "grasp_assisted_by_side": {"right": True, "left": False},
@@ -652,6 +688,50 @@ def test_reply_done_metadata(monkeypatch):
         body["done_prob_by_side"] = invalid
         with pytest.raises(ProtocolError, match="done_prob_by_side"):
             client.infer(None, require_done_sides=ARM_SIDES)
+
+
+@pytest.mark.parametrize("keyword_request", [False, True])
+def test_logged_remote_client_attaches_rtc_request_metadata(monkeypatch, keyword_request):
+    metadata = {
+        "rtc_prefix_len_by_side": {"right": 15, "left": 0},
+        "rtc_delay_by_side": {"right": 4, "left": 0},
+        "rtc_prev_assisted_by_side": {"right": True, "left": False},
+    }
+    client = LoggedRemoteClient.__new__(LoggedRemoteClient)
+    client.transport = SimpleNamespace(on_observation_sent=ContextVar("sent", default=None))
+    reply = SimpleNamespace(message_type=MessageType.ACTION, body={})
+    sent_bodies = []
+
+    def base_exchange(request):
+        sent_bodies.append(deepcopy(request.body))
+        return reply
+
+    exchange = Mock(side_effect=base_exchange)
+    monkeypatch.setattr(RemoteClient, "_exchange", exchange)
+
+    def infer(self, request):
+        if keyword_request:
+            return self._exchange(request=request)
+        return self._exchange(request)
+
+    monkeypatch.setattr(RemoteClient, "infer", infer)
+    observation = SimpleNamespace(message_type=MessageType.OBSERVATION, body={"delay": 4})
+    assert client.infer(observation, request_metadata=metadata) is reply
+    assert sent_bodies[-1] == {"delay": 4, **metadata}
+    assert _request_metadata.get() is None
+
+    control = SimpleNamespace(message_type=MessageType.CONTROL, body={})
+    client.infer(control, request_metadata=metadata)
+    assert sent_bodies[-1] == {}
+
+    exchange.side_effect = TimeoutError("exchange failed")
+    with pytest.raises(TimeoutError, match="exchange failed"):
+        client.infer(observation, request_metadata=metadata)
+    assert _request_metadata.get() is None
+    exchange.side_effect = base_exchange
+    next_observation = SimpleNamespace(message_type=MessageType.OBSERVATION, body={"delay": 0})
+    client.infer(next_observation)
+    assert sent_bodies[-1] == {"delay": 0}
 
 
 class _IK:
@@ -1449,6 +1529,180 @@ def test_overlap_buffer_ensembles_aligned_chunks_and_flushes_on_grasp_assist(con
     runner.close("test")
 
 
+@pytest.mark.parametrize("arm_mode", ["single_right", "single_left"])
+@pytest.mark.parametrize("overlap_enabled", [False, True])
+def test_rtc_guided_single_arm_continuation_delay_and_independent_overlap(
+    config, monkeypatch, arm_mode, overlap_enabled,
+):
+    clock = _Clock()
+    monkeypatch.setattr(runtime, "time", clock)
+    monkeypatch.setattr(runtime, "ThreadPoolExecutor", _ManualExecutor)
+    server = config["server"]
+    server["arm_mode"] = arm_mode
+    server["refill_seconds"] = 1.65
+    server["rtc"]["enabled"] = True
+    side = configured_sides(arm_mode)[0]
+
+    class _SingleRemote(_Remote):
+        def __init__(self):
+            self.call_index = 0
+
+        def infer(self, request, *, on_observation_sent, **kwargs):
+            on_observation_sent()
+            self.call_index += 1
+            actions = torch.arange(50, dtype=torch.float32).unsqueeze(1).repeat(1, 10)
+            actions = actions * 0.001 + self.call_index * 0.1
+            provenance = ActionProvenance(
+                request.observation.capture_time, request.observation.task,
+                request.observation.task_version, request.observation.observation_id,
+                request.request_id, request.generation, self.session_id, self.instance_id, self.artifact_identity,
+            )
+            return ActionChunk(-actions, actions, provenance, 50), 0.1
+
+    runner = runtime.RemoteChunkRunner(
+        _SingleRemote(), server, "pick_cube", "execute", overlap={"enabled": overlap_enabled},
+    )
+
+    def sample():
+        return {"observation.state": np.zeros(10, dtype=np.float32)}, clock.now - 0.005, {}
+
+    clock.sleep(0.04)
+    runner.request_if_needed(sample)
+    assert runner.request.mode is ExecutionMode.RTC_GUIDED
+    assert runner.request.delay == 0
+    assert runner.request.continuation.canonical_actions is None
+    assert runner.request.continuation.model_actions is None
+    assert runner.executor.calls[-1][3]["request_metadata"] == {
+        "rtc_prefix_len_by_side": {side: 0}, "rtc_delay_by_side": {side: 0},
+        "rtc_prev_assisted_by_side": {side: False},
+    }
+    clock.sleep(0.12)
+    runner.executor.receive()
+    runner.request_if_needed(lambda: None)
+    assert runner.pop_action(side).cursor == 0
+
+    clock.sleep(0.04)
+    runner.request_if_needed(sample)
+    assert len(runner.executor.calls) == 2
+    wire = runner.request
+    assert wire.delay == 4
+    prefix = wire.continuation.canonical_actions
+    assert prefix.shape == (15, 10) and prefix.dtype == torch.float32
+    expected = 0.1 + np.arange(1, 16, dtype=np.float32)[:, None] * 0.001
+    np.testing.assert_allclose(prefix.numpy(), np.repeat(expected, 10, axis=1))
+    torch.testing.assert_close(wire.continuation.model_actions, prefix)
+    assert runner.executor.calls[-1][3]["request_metadata"] == {
+        "rtc_prefix_len_by_side": {side: 15}, "rtc_delay_by_side": {side: 4},
+        "rtc_prev_assisted_by_side": {side: False},
+    }
+    assert runner.pop_action(side).cursor == 1
+    clock.sleep(0.08)
+    runner.executor.receive()
+    runner.request_if_needed(lambda: None)
+    step = runner.pop_action(side)
+    assert step.cursor == 2 and step.action[0] == pytest.approx(0.201)
+    if overlap_enabled:
+        assert len(step.overlap_actions) == 2
+        assert step.overlap_actions[0][0] == pytest.approx(0.201)
+        assert step.overlap_actions[1][0] == pytest.approx(0.102)
+    else:
+        assert step.overlap_actions == () and step.overlap_weights == ()
+
+    runner.replan_after_grasp(side, "grasp_closed")
+    assert runner.arm_state(side).runtime.queue.qsize() == 0
+    clock.sleep(0.04)
+    runner.request_if_needed(sample)
+    assert runner.request.delay == 0
+    assert runner.request.continuation.canonical_actions is None
+    assert runner.request.continuation.model_actions is None
+    assert runner.executor.calls[-1][3]["request_metadata"] == {
+        "rtc_prefix_len_by_side": {side: 0}, "rtc_delay_by_side": {side: 0},
+        "rtc_prev_assisted_by_side": {side: False},
+    }
+    runner.close("test")
+
+
+def test_rtc_guided_bimanual_asymmetric_continuation_and_paused_arm(config, monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(runtime, "time", clock)
+    monkeypatch.setattr(runtime, "ThreadPoolExecutor", _ManualExecutor)
+    server = config["server"]
+    server["rtc"]["enabled"] = True
+    server["refill_seconds"] = 1.65
+
+    class _AssistedRemote(_Remote):
+        def __init__(self):
+            self.call_index = 0
+
+        def infer(self, request, *, on_observation_sent, reply_metadata, **kwargs):
+            reply_metadata["grasp_assisted_by_side"] = {"right": True, "left": self.call_index > 0}
+            self.call_index += 1
+            return super().infer(request, on_observation_sent=on_observation_sent, **kwargs)
+
+    runner = runtime.RemoteChunkRunner(_AssistedRemote(), server, "pick_cube", "execute")
+
+    def sample():
+        return {"observation.state": np.zeros(20, dtype=np.float32)}, clock.now - 0.005, {}
+
+    clock.sleep(0.04)
+    runner.request_if_needed(sample)
+    assert runner.request.continuation.canonical_actions is None
+    assert runner.request.continuation.model_actions is None
+    assert runner.request.delay == 0
+    clock.sleep(0.12)
+    runner.executor.receive()
+    runner.request_if_needed(lambda: None)
+    for _ in range(48):
+        assert runner.pop_action("right") is not None
+    for _ in range(35):
+        assert runner.pop_action("left") is not None
+
+    # Both arms participate with different valid lengths and capped delays.
+    clock.sleep(0.04)
+    runner.request_if_needed(sample)
+    wire = runner.request
+    prefix = wire.continuation.canonical_actions
+    assert prefix.shape == (15, 20) and prefix.dtype == torch.float32
+    torch.testing.assert_close(wire.continuation.model_actions, prefix)
+    np.testing.assert_allclose(prefix[:2, :10].numpy(), 0.2)
+    np.testing.assert_array_equal(prefix[2:, :10].numpy(), 0.0)
+    np.testing.assert_allclose(prefix[:, 10:].numpy(), 0.7)
+    assert wire.delay == 4
+    assert runner.executor.calls[-1][3]["request_metadata"] == {
+        "rtc_prefix_len_by_side": {"right": 2, "left": 15},
+        "rtc_delay_by_side": {"right": 2, "left": 4},
+        "rtc_prev_assisted_by_side": {"right": True, "left": False},
+    }
+
+    # Clear the right arm during the exchange while the left arm keeps playing.
+    runner.replan_after_grasp("right", "grasp_closed")
+    assert runner.arm_state("right").runtime.queue.qsize() == 0
+    assert not runner.executor.calls[-1][3]["cancelled"]()
+    clock.sleep(0.12)
+    runner.executor.receive()
+    runner.request_if_needed(lambda: None, grasp_paused_sides=("right",))
+    assert runner.arm_state("right").runtime.queue.qsize() == 0
+    for _ in range(35):
+        assert runner.pop_action("left") is not None
+
+    clock.sleep(0.04)
+    runner.request_if_needed(sample, grasp_paused_sides=("right",))
+    wire = runner.request
+    np.testing.assert_array_equal(wire.observation.features["observation.arm_active"], [0., 1.])
+    prefix = wire.continuation.canonical_actions
+    assert prefix.shape == (15, 20) and prefix.dtype == torch.float32
+    torch.testing.assert_close(wire.continuation.model_actions, prefix)
+    np.testing.assert_array_equal(prefix[:, :10].numpy(), 0.0)
+    np.testing.assert_allclose(prefix[:, 10:].numpy(), 0.7)
+    assert wire.delay == 4
+    assert runner.executor.calls[-1][3]["request_metadata"] == {
+        "rtc_prefix_len_by_side": {"right": 0, "left": 15},
+        "rtc_delay_by_side": {"right": 0, "left": 4},
+        "rtc_prev_assisted_by_side": {"right": False, "left": True},
+    }
+    runner.close("test")
+
+
 @pytest.mark.parametrize("converges", [True, False], ids=["converged", "timeout"])
 def test_grasp_pose_gate_delays_midair_close_until_convergence_or_timeout(config, monkeypatch, converges):
     clock = _Clock()
@@ -1505,7 +1759,9 @@ def test_grasp_pose_gate_delays_midair_close_until_convergence_or_timeout(config
 
 
 def test_overlap_and_rtc_config_validation_and_phase2_guard(config, tmp_path):
-    assert config["server"]["rtc"] == {"enabled": False, "mode": "guided", "execution_horizon": 10}
+    assert config["server"]["rtc"] == server_rtc_config({}) == {
+        "enabled": False, "mode": "guided", "execution_horizon": 15,
+    }
     assert overlap_control_config(config["control"]) == {
         "enabled": True, "max_chunks": 3, "decay": 0.75, "flush_on_grasp_assist": True,
     }
@@ -1532,8 +1788,15 @@ def test_overlap_and_rtc_config_validation_and_phase2_guard(config, tmp_path):
         with pytest.raises(ValueError, match=msg):
             server_rtc_config({"rtc": bad_rtc})
 
-    rtc_enabled_server = {**config["server"], "rtc": {"enabled": True, "mode": "guided", "execution_horizon": 10}}
-    with pytest.raises(NotImplementedError, match="Phase 2 guided RTC"):
+    rtc_enabled_server = {**config["server"], "rtc": {"enabled": True, "mode": "trained", "execution_horizon": 15}}
+    with pytest.raises(NotImplementedError, match="mode='trained'"):
         connect_remote(rtc_enabled_server, "pick_cube")
-    with pytest.raises(NotImplementedError, match="Phase 2 guided RTC"):
+    with pytest.raises(NotImplementedError, match="mode='trained'"):
         runtime.RemoteChunkRunner(_Remote(), rtc_enabled_server, "pick_cube", "execute")
+
+    rtc_enabled_server["rtc"]["mode"] = "guided"
+    runner = runtime.RemoteChunkRunner(_Remote(), rtc_enabled_server, "pick_cube", "execute")
+    assert runner.execution_mode is ExecutionMode.RTC_GUIDED and runner.rtc_horizon == 15
+    assert all(arm.runtime.mode is ExecutionMode.RTC_GUIDED and arm.runtime.chunk_merge == "aligned"
+               for arm in runner.arms.values())
+    runner.close("test")

@@ -22,8 +22,8 @@ server:
   task: pick_cube
   rtc:
     enabled: false
-    mode: guided  # guided | trained (Phase 2 A/B switch; reserved)
-    execution_horizon: 10
+    mode: guided  # guided | trained (trained is reserved)
+    execution_horizon: 15
 
 ipc:
   endpoint: tcp://127.0.0.1:5557

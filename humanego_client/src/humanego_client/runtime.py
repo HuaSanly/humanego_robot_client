@@ -126,6 +126,13 @@ class _OverlapBuffer:
 class _ObservationChunkRuntime(ChunkRuntime):
     _joining_request = False
 
+    def __init__(self, *, mode, chunk_merge, **kwargs):
+        # LeRobot reserves aligned construction for CHUNK, but its aligned merge
+        # also works for guided RTC using the actual observation commitment cursor.
+        super().__init__(mode=mode, chunk_merge="append" if mode is ExecutionMode.RTC_GUIDED else chunk_merge,
+                         **kwargs)
+        self.chunk_merge = chunk_merge
+
     def check_deadlines(self) -> None:
         # The transport times out individual requests. The runner owns the
         # episode deadline and keeps polling for observations between requests.
@@ -160,7 +167,7 @@ class _ArmChunkState:
         self._trace_next_chunk_step = 0
         self.runtime_now = time.monotonic()
         self.runtime = _ObservationChunkRuntime(
-            mode=ExecutionMode.CHUNK,
+            mode=runner.execution_mode,
             action_interval=float(config["action_interval_s"]),
             refill_seconds=float(config["refill_seconds"]),
             max_observation_age_s=float(config["max_observation_age_s"]),
@@ -226,6 +233,13 @@ class _ArmChunkState:
         resuming_grasp = accepted and self._awaiting_grasp_chunk
         flushed_unassisted = False
         if accepted:
+            if self.runtime.mode is ExecutionMode.RTC_GUIDED:
+                queue = self.runtime.queue
+                with queue.lock:
+                    # The server re-encodes canonical actions; native delay estimation
+                    # needs their matching model-side snapshot length.
+                    if queue.original_queue is None and queue.queue is not None:
+                        queue.original_queue = queue.queue.clone()
             raw_actions = (
                 result.canonical_actions.detach().cpu().numpy()
                 if isinstance(result.canonical_actions, torch.Tensor)
@@ -263,6 +277,7 @@ class _ArmChunkState:
             sent_at = self.runner.sent_at
             self._trace_request(
                 request, "chunk_merged", at=now, accepted=accepted, reason=reason,
+                execution_mode=self.runtime.mode.value,
                 queue_before=queue_before, queue_after=queue_after, received_steps=received,
                 trimmed_steps=trimmed, replaced_steps=replaced, added_steps=added,
                 blended_steps=0 if expired else self.runtime.last_accept.get("blended_steps", 0),
@@ -277,9 +292,9 @@ class _ArmChunkState:
                                     queue_steps=queue_after, overlap_chunks=len(self._overlap))
         LOG.log(
             logging.INFO if accepted else logging.WARNING if expired or unusable else logging.ERROR,
-            "CHUNK_RX side=%s req=%s elapsed=%.0fms obs_age=%.0fms received=%d added=%d rejected=%d "
+            "CHUNK_RX side=%s req=%s mode=%s elapsed=%.0fms obs_age=%.0fms received=%d added=%d rejected=%d "
             "trimmed=%d replaced=%d queue=%d->%d overlap=%d grasp_assisted=%s flushed=%s result=%s",
-            self.side, request.request_id[:8],
+            self.side, request.request_id[:8], self.runtime.mode.value,
             (now - (self.runner.sent_at if self.runner.sent_at is not None else request.submitted_at)) * 1000,
             age * 1000,
             received,
@@ -517,13 +532,13 @@ class RemoteChunkRunner:
     def __init__(self, client, config: dict, task: str, control_mode: str, *, episode=None,
                  trace=None, episode_id=None, overlap: dict | None = None, rtc: dict | None = None):
         rtc_cfg = server_rtc_config({"rtc": rtc} if rtc is not None else config)
-        if rtc_cfg["enabled"]:
-            raise NotImplementedError(
-                "server.rtc.enabled=true is reserved for Phase 2 guided RTC and is not yet active"
-            )
+        if rtc_cfg["enabled"] and rtc_cfg["mode"] == "trained":
+            raise NotImplementedError("server.rtc.mode='trained' is reserved and not yet active")
         self.client = client
         self.config = config
         self.rtc = rtc_cfg
+        self.execution_mode = ExecutionMode.RTC_GUIDED if rtc_cfg["enabled"] else ExecutionMode.CHUNK
+        self.rtc_horizon = int(rtc_cfg["execution_horizon"]) if rtc_cfg["enabled"] else 0
         self.task = task
         self.trace = trace
         self.episode_id = episode_id
@@ -633,7 +648,7 @@ class RemoteChunkRunner:
 
         def reconnect():
             self.client.close()
-            return connect_remote(self.config, self.task)[0]
+            return connect_remote({**self.config, "rtc": self.rtc}, self.task)[0]
 
         self._trace_request(request, "session_reopening")
         self._reconnecting = self.executor.submit(reconnect)
@@ -764,15 +779,46 @@ class RemoteChunkRunner:
             return
         bimanual = len(self.sides) == 2
         continuation = wire_anchor.continuation
+        wire_delay = wire_anchor.delay
+        prefix_len_by_side = dict.fromkeys(self.sides, 0)
+        delay_by_side = dict.fromkeys(self.sides, 0)
+        infer_kwargs = {}
         if bimanual:
             features = {**features, "observation.arm_active": np.array(
                 [float(side in arm_requests) for side in ARM_SIDES], dtype=np.float32,
             )}
+        if self.execution_mode is ExecutionMode.RTC_GUIDED:
+            prefixes = {}
+            prev_assisted_by_side = dict.fromkeys(self.sides, False)
+            for side, arm_request in arm_requests.items():
+                arm_canon = arm_request.continuation.canonical_actions
+                if arm_canon is not None and len(arm_canon):
+                    prefixes[side] = arm_canon[:self.rtc_horizon]
+                    prefix_len_by_side[side] = len(prefixes[side])
+                    delay_by_side[side] = min(int(arm_request.delay), prefix_len_by_side[side])
+                prev_assisted_by_side[side] = bool(self.arms[side]._last_grasp_assisted)
+            packed = None
+            if prefixes:
+                if bimanual:
+                    packed = torch.zeros((max(prefix_len_by_side.values()), 20), dtype=torch.float32)
+                    for side, arm_canon in prefixes.items():
+                        start = 10 * ARM_SIDES.index(side)
+                        packed[:len(arm_canon), start:start + 10] = arm_canon
+                else:
+                    packed = prefixes[self.sides[0]]
+            continuation = replace(continuation, canonical_actions=packed, model_actions=packed)
+            wire_delay = max(delay_by_side.values())
+            infer_kwargs["request_metadata"] = {
+                "rtc_prefix_len_by_side": prefix_len_by_side,
+                "rtc_delay_by_side": delay_by_side,
+                "rtc_prev_assisted_by_side": prev_assisted_by_side,
+            }
+        elif bimanual:
             # Chunk inference is observation-only. Each arm aligns its own
             # result locally, so no shared action continuation is sent.
             continuation = replace(continuation, model_actions=None, canonical_actions=None)
         wire = replace(wire_anchor, observation=replace(wire_anchor.observation, features=features),
-                       continuation=continuation)
+                       continuation=continuation, delay=wire_delay)
         self.request = wire
         self._arm_requests = arm_requests
         cancelled = self._request_cancelled = Event()
@@ -782,6 +828,8 @@ class RemoteChunkRunner:
             queued = arm.runtime.queue.qsize()
             arm._trace_request(
                 request, "refill_requested", reason="refill" if arm.actions_added else "startup",
+                execution_mode=arm.runtime.mode.value, rtc_delay=delay_by_side[side],
+                rtc_prefix_len=prefix_len_by_side[side],
                 queue_steps=queued, buffer_s=queued * arm.action_interval, effective_refill_s=arm.runtime.effective_refill,
                 observation_cursor=request.observation.action_cursor, queue_cursor=request.continuation.cursor,
                 **frame_context,
@@ -794,6 +842,7 @@ class RemoteChunkRunner:
             require_done=True, require_done_sides=self.sides if bimanual else None,
             reply_metadata=reply_metadata,
             cancelled=partial(self._inference_cancelled, wire, cancelled),
+            **infer_kwargs,
         )
 
     def _inference_cancelled(self, request, cancelled):

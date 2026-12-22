@@ -34,7 +34,7 @@ _OVERLAP_DEFAULTS = {
 _RTC_DEFAULTS = {
     "enabled": False,
     "mode": "guided",
-    "execution_horizon": 10,
+    "execution_horizon": 15,
 }
 DEFAULT_GRASP_POSE_GATE_TOLERANCE_M = 0.015
 DEFAULT_GRASP_POSE_GATE_TIMEOUT_S = 0.50
