@@ -125,6 +125,8 @@ class _OverlapBuffer:
 
 class _ObservationChunkRuntime(ChunkRuntime):
     _joining_request = False
+    _TURNAROUND_WINDOW = 16
+    _TURNAROUND_PERCENTILE = 75.0
 
     def __init__(self, *, mode, chunk_merge, **kwargs):
         # LeRobot reserves aligned construction for CHUNK, but its aligned merge
@@ -132,6 +134,22 @@ class _ObservationChunkRuntime(ChunkRuntime):
         super().__init__(mode=mode, chunk_merge="append" if mode is ExecutionMode.RTC_GUIDED else chunk_merge,
                          **kwargs)
         self.chunk_merge = chunk_merge
+
+    @property
+    def turnaround(self) -> float:
+        """Steady-state turnaround resistant to isolated latency spikes.
+
+        ChunkRuntime's default ``max(self.turnarounds)`` over a 100-request
+        window permanently ratchets ``effective_refill`` to the worst single
+        spike, triggering early refills that overwrite unexecuted chunk tails.
+        """
+        recent = list(self.turnarounds)[-self._TURNAROUND_WINDOW :]
+        if not recent:
+            return min(self._initial_turnaround, self.refill_seconds)
+        if len(recent) < 4:
+            ordered = sorted(recent)
+            return float(ordered[(len(ordered) - 1) // 2])
+        return float(np.percentile(recent, self._TURNAROUND_PERCENTILE))
 
     def check_deadlines(self) -> None:
         # The transport times out individual requests. The runner owns the

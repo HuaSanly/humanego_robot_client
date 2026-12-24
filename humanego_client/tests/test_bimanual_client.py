@@ -1850,3 +1850,34 @@ def test_solve_tcp_prioritizes_position_and_tracks_rotation_with_joint_limits():
     assert sol_rot.position_error_m < 0.001
     assert sol_rot.rotation_error_rad < 0.05
     assert sol_rot.joints["ArmR07_Joint"] > -0.52
+
+
+def test_observation_chunk_runtime_effective_refill_ignores_isolated_spikes():
+    interval = 1.0 / 30.0
+    rt = runtime._ObservationChunkRuntime(
+        mode=ExecutionMode.CHUNK,
+        chunk_merge="aligned",
+        action_interval=interval,
+        refill_seconds=0.7,
+        max_observation_age_s=3.0,
+        action_timeout_s=10.0,
+        startup_timeout_s=30.0,
+    )
+    # Cold-start turnaround must not ratchet refill far above refill_seconds.
+    rt._initial_turnaround = 1.95
+    assert rt.turnaround == pytest.approx(0.7)
+    assert rt.effective_refill == pytest.approx(0.7 + interval)
+
+    # One isolated slow request in a steady-state window must not pin effective_refill.
+    for val in [0.64, 0.65, 0.66, 1.63, 0.65, 0.64, 0.66, 0.65]:
+        rt.turnarounds.append(val)
+    assert rt.turnaround < 0.67
+    assert rt.effective_refill == pytest.approx(0.7)
+
+    # Sustained higher steady-state latency does raise effective_refill appropriately.
+    rt.turnarounds.clear()
+    for val in [0.85, 0.86, 0.84, 0.87, 0.85, 0.86]:
+        rt.turnarounds.append(val)
+    assert rt.turnaround == pytest.approx(np.percentile([0.85, 0.86, 0.84, 0.87, 0.85, 0.86], 75.0))
+    assert rt.effective_refill == pytest.approx(rt.turnaround + interval)
+
