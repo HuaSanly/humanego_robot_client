@@ -1800,3 +1800,53 @@ def test_overlap_and_rtc_config_validation_and_phase2_guard(config, tmp_path):
     assert all(arm.runtime.mode is ExecutionMode.RTC_GUIDED and arm.runtime.chunk_merge == "aligned"
                for arm in runner.arms.values())
     runner.close("test")
+
+
+def test_solve_tcp_prioritizes_position_and_tracks_rotation_with_joint_limits():
+    from scipy.spatial.transform import Rotation
+    from humanego_client.ik import ArmIK, TCP_POSITION_TOLERANCE_M
+
+    def make_ik(limits):
+        ik = ArmIK.__new__(ArmIK)
+        ik.side = "right"
+        ik.active_joint_names = list(RIGHT_ARM_JOINTS)
+        ik.link_names = ["base_link", *RIGHT_ARM_JOINTS]
+        ik.active_indices = list(range(1, 8))
+        ik.joint_limits = dict(limits)
+
+        def fk(full):
+            q = full[1:8]
+            T = np.eye(4, dtype=np.float64)
+            T[:3, 3] = [0.4 + 0.1 * q[0], 0.1 * q[1], 0.2 + 0.1 * q[2]]
+            T[:3, :3] = Rotation.from_euler("xyz", [q[3], q[4] + q[5], q[6]]).as_matrix()
+            return T
+
+        ik.chain = SimpleNamespace(links=[None] * 8, forward_kinematics=fk)
+        return ik
+
+    # 1. Unreachable 90-deg orientation must never sacrifice TCP position.
+    tight_limits = {name: (-1.0, 1.0) for name in RIGHT_ARM_JOINTS}
+    for name in RIGHT_ARM_JOINTS[3:]:
+        tight_limits[name] = (-0.05, 0.05)
+    ik_tight = make_ik(tight_limits)
+    current = dict.fromkeys(RIGHT_ARM_JOINTS, 0.0)
+    target = np.eye(4, dtype=np.float64)
+    target[:3, 3] = [0.415, 0.015, 0.215]
+    target[:3, :3] = Rotation.from_euler("y", math.pi / 2).as_matrix()
+    sol = ik_tight.solve_tcp(target, np.eye(4), current, max_delta_rad=0.25)
+    assert sol.position_error_m < 0.001
+    assert sol.position_error_m <= TCP_POSITION_TOLERANCE_M
+
+    # 2. When wrist pitch hits -0.52, redundant DOF still closes rotation without losing position.
+    arm_limits = {name: (-1.5, 1.5) for name in RIGHT_ARM_JOINTS}
+    arm_limits["ArmR07_Joint"] = (-0.52, 0.52)
+    ik_arm = make_ik(arm_limits)
+    current_pinned = dict.fromkeys(RIGHT_ARM_JOINTS, 0.0)
+    current_pinned["ArmR07_Joint"] = -0.52
+    target_rot = np.eye(4, dtype=np.float64)
+    target_rot[:3, 3] = [0.4, 0.0, 0.2]
+    target_rot[:3, :3] = Rotation.from_euler("y", -0.30).as_matrix()
+    sol_rot = ik_arm.solve_tcp(target_rot, np.eye(4), current_pinned, max_delta_rad=0.25)
+    assert sol_rot.position_error_m < 0.001
+    assert sol_rot.rotation_error_rad < 0.05
+    assert sol_rot.joints["ArmR07_Joint"] > -0.52

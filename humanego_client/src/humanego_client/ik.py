@@ -40,8 +40,13 @@ GRIPPER_FEEDBACK_INDEX = {"left": 8, "right": 9}
 GRIPPER_COMMAND_INDEX = {"left": LEFT_GRIPPER_COMMAND_INDEX, "right": RIGHT_GRIPPER_COMMAND_INDEX}
 IK_ROTATION_RESIDUAL_TOLERANCE_RAD = 0.20
 TCP_POSITION_TOLERANCE_M = 0.005
+IK_ROTATION_WEIGHT = 1.0
+IK_ROTATION_CAP_RAD = 0.50
 IK_JOINT_STEP_WEIGHT = 0.35
+IK_JOINT_LIMIT_WEIGHT = 0.15
+IK_JOINT_LIMIT_MARGIN_FRACTION = 0.15
 IK_POSITION_ONLY_JOINT_WEIGHT = 0.15
+IK_SOLVE_TOL = 1e-4
 
 
 class TCPIKUnavailable(RuntimeError):
@@ -263,6 +268,17 @@ class ArmIK:
         free = lower < upper
         full_seed = self._seed(current)
         target_rotation_transpose = target[:3, :3].T
+        free_urdf_lower = urdf_lower[free]
+        free_urdf_upper = urdf_upper[free]
+        free_urdf_span = free_urdf_upper - free_urdf_lower
+        finite_span = (
+            np.isfinite(free_urdf_lower)
+            & np.isfinite(free_urdf_upper)
+            & (free_urdf_span > 0.0)
+        )
+        limit_band = np.where(
+            finite_span, IK_JOINT_LIMIT_MARGIN_FRACTION * free_urdf_span, 1.0
+        )
 
         def evaluate(variables):
             angles = reference.copy()
@@ -278,12 +294,34 @@ class ArmIK:
         def rotation_residual(tcp):
             return Rotation.from_matrix(target_rotation_transpose @ tcp[:3, :3]).as_rotvec()
 
+        def bounded_rotation_residual(tcp):
+            # Smoothly cap large unreachable orientation errors so rotation tracking
+            # cannot pull TCP position away from the target beyond sub-millimetre scale.
+            rot_vec = rotation_residual(tcp)
+            rot_norm = float(np.linalg.norm(rot_vec))
+            scale = IK_ROTATION_WEIGHT / (
+                IK_ROTATION_RESIDUAL_TOLERANCE_RAD
+                * math.hypot(1.0, rot_norm / IK_ROTATION_CAP_RAD)
+            )
+            return scale * rot_vec
+
+        def joint_limit_margin_residual(angles_free):
+            margin = np.zeros_like(angles_free)
+            if np.any(finite_span):
+                q = angles_free[finite_span]
+                band = limit_band[finite_span]
+                low_push = np.maximum(0.0, (free_urdf_lower[finite_span] + band - q) / band)
+                high_push = np.maximum(0.0, (q - (free_urdf_upper[finite_span] - band)) / band)
+                margin[finite_span] = IK_JOINT_LIMIT_WEIGHT * (low_push - high_push)
+            return margin
+
         def weighted_residual(variables):
             angles, _, tcp = evaluate(variables)
             return np.concatenate((
                 position_residual(tcp),
-                0.25 * rotation_residual(tcp) / IK_ROTATION_RESIDUAL_TOLERANCE_RAD,
+                bounded_rotation_residual(tcp),
                 IK_JOINT_STEP_WEIGHT * (angles[free] - reference[free]) / 0.25,
+                joint_limit_margin_residual(angles[free]),
             ))
 
         def position_only_residual(variables):
@@ -293,20 +331,39 @@ class ArmIK:
                 IK_POSITION_ONLY_JOINT_WEIGHT * (angles[free] - reference[free]) / 0.25,
             ))
 
-        variables = reference[free]
+        seed_variables = reference[free]
+        variables = seed_variables
         bounds = (lower[free], upper[free])
         if variables.size:
-            variables = least_squares(weighted_residual, variables, bounds=bounds, max_nfev=24).x
+            variables = least_squares(
+                weighted_residual,
+                variables,
+                bounds=bounds,
+                ftol=IK_SOLVE_TOL,
+                xtol=IK_SOLVE_TOL,
+                max_nfev=32,
+            ).x
         angles, ee, tcp = evaluate(variables)
         position_error = float(np.linalg.norm(tcp[:3, 3] - target[:3, 3]))
         position_only = bool(variables.size and position_error > TCP_POSITION_TOLERANCE_M)
         if position_only:
-            variables = least_squares(
-                position_only_residual,
-                variables, bounds=bounds, max_nfev=12,
-            ).x
-            angles, ee, tcp = evaluate(variables)
-            position_error = float(np.linalg.norm(tcp[:3, 3] - target[:3, 3]))
+            best = (position_error, angles, ee, tcp)
+            for start, budget in ((variables, 16), (seed_variables, 20)):
+                candidate_vars = least_squares(
+                    position_only_residual,
+                    start,
+                    bounds=bounds,
+                    ftol=IK_SOLVE_TOL,
+                    xtol=IK_SOLVE_TOL,
+                    max_nfev=budget,
+                ).x
+                cand_angles, cand_ee, cand_tcp = evaluate(candidate_vars)
+                cand_error = float(np.linalg.norm(cand_tcp[:3, 3] - target[:3, 3]))
+                if np.isfinite(cand_error) and cand_error < best[0]:
+                    best = (cand_error, cand_angles, cand_ee, cand_tcp)
+                if best[0] <= TCP_POSITION_TOLERANCE_M:
+                    break
+            position_error, angles, ee, tcp = best
         if not np.isfinite(angles).all() or not np.isfinite(tcp).all():
             raise TCPIKUnavailable("nonfinite_tcp_solution")
         if np.any(angles < lower) or np.any(angles > upper):
